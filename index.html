@@ -1642,18 +1642,46 @@
       }
     }
 
+    function asArray(val) {
+      if (Array.isArray(val)) return val.filter(v => v !== null && v !== undefined);
+      if (val && typeof val === "object") {
+        return Object.keys(val)
+          .sort((a, b) => Number(a) - Number(b))
+          .map(k => val[k])
+          .filter(v => v !== null && v !== undefined);
+      }
+      return [];
+    }
+
     function normalizeStateArrays() {
+      if (!state || typeof state !== "object") state = buildDefaultState();
       if (!state.firebaseUrl) state.firebaseUrl = DEFAULT_FIREBASE_URL;
-      if (!state.rigFolders) state.rigFolders = [];
-      if (!state.teamFolders) state.teamFolders = [];
-      if (!state.shareLinks) state.shareLinks = [];
-      if (!state.reminders) state.reminders = [];
-      if (!state.timelineMarkers) state.timelineMarkers = [];
+      state.rigFolders = asArray(state.rigFolders);
+      state.teamFolders = asArray(state.teamFolders);
+      state.shareLinks = asArray(state.shareLinks);
+      state.reminders = asArray(state.reminders);
+      state.timelineMarkers = asArray(state.timelineMarkers);
+      state.team = asArray(state.team);
+      state.customTemplates = asArray(state.customTemplates);
+      state.rigs = asArray(state.rigs);
+
       if (state.gmailWebhookUrl === undefined) state.gmailWebhookUrl = "";
       if (state.gmailCcEmail === undefined) state.gmailCcEmail = "";
       if (state.gmailAlertsEnabled === undefined) state.gmailAlertsEnabled = true;
-      (state.team || []).forEach(m => { if (m.email === undefined) m.email = ""; });
-      state.rigs.forEach(r => { if (!r.files) r.files = []; });
+
+      state.team.forEach(m => {
+        if (m && m.email === undefined) m.email = "";
+      });
+
+      state.rigs.forEach(r => {
+        if (!r) return;
+        r.files = asArray(r.files);
+        r.customs = asArray(r.customs);
+        r.stages = asArray(r.stages);
+        r.layoutReviews = asArray(r.layoutReviews);
+        r.history = asArray(r.history);
+        r.comments = asArray(r.comments);
+      });
     }
 
     function loadLocalFallback() {
@@ -1672,6 +1700,7 @@
         alert("🔒 Modo Lector activo: No tenés permisos para modificar ni guardar cambios.");
         return;
       }
+      normalizeStateArrays();
       pushUndoSnapshot(toastMsg);
 
       const prevGantt = document.querySelector(".gantt-container");
@@ -3136,12 +3165,19 @@
     }
 
     async function processUploadedFiles(rigId, fileList) {
+      normalizeStateArrays();
       const rig = state.rigs.find(r => r.id === rigId);
-      if (!rig) return;
-      if (!rig.files) rig.files = [];
+      if (!rig) {
+        alert("⚠️ No se encontró la ficha del rig para guardar el archivo.");
+        return;
+      }
+      rig.files = asArray(rig.files);
+      rig.history = asArray(rig.history);
 
       isUploadingFile = true;
       renderCurrentRoute();
+
+      let uploadedCount = 0;
 
       try {
         for (let i = 0; i < fileList.length; i++) {
@@ -3155,7 +3191,10 @@
             await new Promise((resolve, reject) => {
               google.script.run
                 .withSuccessHandler((res) => {
-                  if (res && res.fileRecord) rig.files.push(res.fileRecord);
+                  if (res && res.fileRecord) {
+                    rig.files.push(res.fileRecord);
+                    uploadedCount++;
+                  }
                   resolve(res);
                 })
                 .withFailureHandler((err) => reject(err))
@@ -3176,6 +3215,7 @@
               storagePath: snapshot.ref.fullPath,
               allowReaderDownload: false
             });
+            uploadedCount++;
           } else {
             const { dataUrl } = await fileToBase64(file);
             rig.files.push({
@@ -3187,14 +3227,16 @@
               dataUrl: file.size <= 4 * 1024 * 1024 ? dataUrl : "#",
               allowReaderDownload: false
             });
+            uploadedCount++;
           }
         }
-        if (!rig.history) rig.history = [];
-        rig.history.unshift({
-          date: new Date().toLocaleString(),
-          action: `Archivo(s) subido(s) (${fileList.length}) a ${rig.name}`
-        });
-        if (!HAS_GAS_API) await commitSave("Archivo(s) subido(s) y guardado(s) en Firebase");
+        if (uploadedCount > 0) {
+          rig.history.unshift({
+            date: new Date().toLocaleString(),
+            action: `Archivo(s) subido(s) (${uploadedCount}) a ${rig.name}`
+          });
+        }
+        if (!HAS_GAS_API) await commitSave(`Archivo(s) (${uploadedCount}) subido(s) y guardado(s) en Firebase`);
         else showToast("☁️ Archivo(s) subido(s) a Google Drive");
       } catch (err) {
         console.error("Error al subir archivo:", err);
