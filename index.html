@@ -679,7 +679,6 @@
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-storage-compat.js"></script>
 
   <!-- PANTALLA DE LOGIN PRIVADO -->
   <div class="cloud-loader" id="auth-gate" style="display:none;background:radial-gradient(circle at top, #131f3a 0%, #070b14 100%);padding:20px;">
@@ -987,16 +986,12 @@
     let fbApp = null;
     let fbAuth = null;
     let fbDb = null;
-    let fbStorage = null;
     let currentAuthUser = null;
 
     if (typeof firebase !== "undefined") {
       fbApp = firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG);
       fbAuth = firebase.auth();
       fbDb = firebase.database();
-      if (typeof firebase.storage === "function") {
-        fbStorage = firebase.storage();
-      }
     }
 
     async function handleFirebaseLogin(e) {
@@ -1642,46 +1637,18 @@
       }
     }
 
-    function asArray(val) {
-      if (Array.isArray(val)) return val.filter(v => v !== null && v !== undefined);
-      if (val && typeof val === "object") {
-        return Object.keys(val)
-          .sort((a, b) => Number(a) - Number(b))
-          .map(k => val[k])
-          .filter(v => v !== null && v !== undefined);
-      }
-      return [];
-    }
-
     function normalizeStateArrays() {
-      if (!state || typeof state !== "object") state = buildDefaultState();
       if (!state.firebaseUrl) state.firebaseUrl = DEFAULT_FIREBASE_URL;
-      state.rigFolders = asArray(state.rigFolders);
-      state.teamFolders = asArray(state.teamFolders);
-      state.shareLinks = asArray(state.shareLinks);
-      state.reminders = asArray(state.reminders);
-      state.timelineMarkers = asArray(state.timelineMarkers);
-      state.team = asArray(state.team);
-      state.customTemplates = asArray(state.customTemplates);
-      state.rigs = asArray(state.rigs);
-
+      if (!state.rigFolders) state.rigFolders = [];
+      if (!state.teamFolders) state.teamFolders = [];
+      if (!state.shareLinks) state.shareLinks = [];
+      if (!state.reminders) state.reminders = [];
+      if (!state.timelineMarkers) state.timelineMarkers = [];
       if (state.gmailWebhookUrl === undefined) state.gmailWebhookUrl = "";
       if (state.gmailCcEmail === undefined) state.gmailCcEmail = "";
       if (state.gmailAlertsEnabled === undefined) state.gmailAlertsEnabled = true;
-
-      state.team.forEach(m => {
-        if (m && m.email === undefined) m.email = "";
-      });
-
-      state.rigs.forEach(r => {
-        if (!r) return;
-        r.files = asArray(r.files);
-        r.customs = asArray(r.customs);
-        r.stages = asArray(r.stages);
-        r.layoutReviews = asArray(r.layoutReviews);
-        r.history = asArray(r.history);
-        r.comments = asArray(r.comments);
-      });
+      (state.team || []).forEach(m => { if (m.email === undefined) m.email = ""; });
+      state.rigs.forEach(r => { if (!r.files) r.files = []; });
     }
 
     function loadLocalFallback() {
@@ -1700,7 +1667,6 @@
         alert("🔒 Modo Lector activo: No tenés permisos para modificar ni guardar cambios.");
         return;
       }
-      normalizeStateArrays();
       pushUndoSnapshot(toastMsg);
 
       const prevGantt = document.querySelector(".gantt-container");
@@ -1731,41 +1697,25 @@
           .saveDatabaseToDrive(JSON.stringify(state), SERVER_VIEW_CODE);
       } else {
         state.lastSavedAt = new Date().toLocaleTimeString();
+        localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(state));
         if (fbDb) {
           isSavingCloud = true;
           updateTopbarUI();
           try {
             await fbDb.ref("rig_management_state").set(state);
-            try {
-              localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(state));
-            } catch (quotaErr) {
-              console.warn("localStorage lleno (no afecta a Firebase):", quotaErr);
-            }
-            isSavingCloud = false;
-            isDirty = false;
-            updateTopbarUI();
-            renderCurrentRoute();
-            const c = document.querySelector(".gantt-container");
-            if (c && savedGanttScrollLeft !== null) c.scrollLeft = savedGanttScrollLeft;
-            window.scrollTo(0, prevWinY);
-            showToast("☁️ " + toastMsg);
           } catch (e) {
-            isSavingCloud = false;
-            updateTopbarUI();
             console.error("Error guardando en Firebase:", e);
-            alert("❌ ERROR AL GUARDAR EN FIREBASE:\n" + (e.message || e) + "\n\nVerificá las reglas de Firebase Realtime Database / Storage o tu conexión.");
-            return;
+            alert("⚠️ Error al guardar en Firebase: " + (e.message || e));
           }
-        } else {
-          localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(state));
-          isDirty = false;
-          updateTopbarUI();
-          renderCurrentRoute();
-          const c = document.querySelector(".gantt-container");
-          if (c && savedGanttScrollLeft !== null) c.scrollLeft = savedGanttScrollLeft;
-          window.scrollTo(0, prevWinY);
-          showToast("💾 " + toastMsg);
+          isSavingCloud = false;
         }
+        isDirty = false;
+        updateTopbarUI();
+        renderCurrentRoute();
+        const c = document.querySelector(".gantt-container");
+        if (c && savedGanttScrollLeft !== null) c.scrollLeft = savedGanttScrollLeft;
+        window.scrollTo(0, prevWinY);
+        showToast("🔒 " + toastMsg);
       }
     }
 
@@ -3045,7 +2995,7 @@
                   ${isUploadingFile ? "Subiendo archivo..." : "Subir archivo o video (.moho, .ai, .psd, .png, .mp4)"}
                 </div>
                 <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px;">
-                  Hacé clic o arrastrá archivos o videos MP4 aquí (se suben directo a Firebase Storage)
+                  Hacé clic o arrastrá archivos o videos MP4 aquí (máx. 8 MB directo; para videos pesados usá enlace Drive)
                 </div>
                 <input type="file" id="rig-file-input" multiple style="display:none;"
                        accept=".moho,.ai,.psd,.png,.jpg,.jpeg,.svg,.pdf,.zip,.rar,.mp4,video/mp4,*/*"
@@ -3165,82 +3115,46 @@
     }
 
     async function processUploadedFiles(rigId, fileList) {
-      normalizeStateArrays();
       const rig = state.rigs.find(r => r.id === rigId);
-      if (!rig) {
-        alert("⚠️ No se encontró la ficha del rig para guardar el archivo.");
-        return;
-      }
-      rig.files = asArray(rig.files);
-      rig.history = asArray(rig.history);
+      if (!rig) return;
+      if (!rig.files) rig.files = [];
 
       isUploadingFile = true;
       renderCurrentRoute();
 
-      let uploadedCount = 0;
-
       try {
         for (let i = 0; i < fileList.length; i++) {
           const file = fileList[i];
-          const parts = file.name.split(".");
-          const ext = parts.length > 1 ? parts.pop() : "file";
-          const fileId = "file-" + Date.now() + "-" + i;
+          const { base64, dataUrl } = await fileToBase64(file);
 
           if (HAS_GAS_API) {
-            const { base64 } = await fileToBase64(file);
             await new Promise((resolve, reject) => {
               google.script.run
                 .withSuccessHandler((res) => {
-                  if (res && res.fileRecord) {
-                    rig.files.push(res.fileRecord);
-                    uploadedCount++;
-                  }
+                  if (res && res.fileRecord) rig.files.push(res.fileRecord);
                   resolve(res);
                 })
                 .withFailureHandler((err) => reject(err))
                 .uploadRigFileToDrive(rigId, file.name, file.type || "application/octet-stream", base64, SERVER_VIEW_CODE);
             });
-          } else if (fbStorage) {
-            const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-            const storageRef = fbStorage.ref(`rigs/${rigId}/${fileId}_${safeName}`);
-            const snapshot = await storageRef.put(file);
-            const downloadUrl = await snapshot.ref.getDownloadURL();
-            rig.files.push({
-              id: fileId,
-              name: file.name,
-              ext,
-              size: file.size,
-              uploadedAt: new Date().toLocaleString(),
-              downloadUrl: downloadUrl,
-              storagePath: snapshot.ref.fullPath,
-              allowReaderDownload: false
-            });
-            uploadedCount++;
           } else {
-            const { dataUrl } = await fileToBase64(file);
+            const parts = file.name.split(".");
+            const ext = parts.length > 1 ? parts.pop() : "file";
             rig.files.push({
-              id: fileId,
+              id: "file-" + Date.now() + "-" + i,
               name: file.name,
               ext,
               size: file.size,
               uploadedAt: new Date().toLocaleString(),
-              dataUrl: file.size <= 4 * 1024 * 1024 ? dataUrl : "#",
+              dataUrl: file.size <= 8 * 1024 * 1024 ? dataUrl : "#",
               allowReaderDownload: false
             });
-            uploadedCount++;
           }
         }
-        if (uploadedCount > 0) {
-          rig.history.unshift({
-            date: new Date().toLocaleString(),
-            action: `Archivo(s) subido(s) (${uploadedCount}) a ${rig.name}`
-          });
-        }
-        if (!HAS_GAS_API) await commitSave(`Archivo(s) (${uploadedCount}) subido(s) y guardado(s) en Firebase`);
+        if (!HAS_GAS_API) commitSave("Archivo(s) adjuntado(s)");
         else showToast("☁️ Archivo(s) subido(s) a Google Drive");
       } catch (err) {
-        console.error("Error al subir archivo:", err);
-        alert("❌ Error al subir archivo a Firebase Storage:\n" + (err.message || err));
+        alert("Error al subir archivo: " + (err.message || err));
       } finally {
         isUploadingFile = false;
         renderCurrentRoute();
@@ -3265,8 +3179,6 @@
         rig.files = rig.files.filter(x => x.id !== fileId);
         if (HAS_GAS_API) {
           google.script.run.deleteRigFileFromDrive(rigId, fileId, SERVER_VIEW_CODE);
-        } else if (fbStorage && f.storagePath) {
-          fbStorage.ref(f.storagePath).delete().catch(err => console.warn("No se pudo borrar del bucket:", err));
         }
         commitSave(`Archivo "${f.name}" eliminado`);
       }
