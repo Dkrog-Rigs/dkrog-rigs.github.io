@@ -330,6 +330,23 @@
     }
     .folder-body { padding: 14px; }
 
+
+    /* Drag & drop equipo */
+    .member-drag-handle {
+      cursor: grab; user-select: none; font-size: 15px; line-height: 1;
+      padding: 4px 7px; border-radius: 6px; color: var(--text-muted);
+      border: 1px dashed var(--border-light); background: var(--bg-input);
+    }
+    .member-drag-handle:hover { color: var(--cyan); border-color: var(--cyan); }
+    .member-drag-handle:active { cursor: grabbing; }
+    .team-member-card.dragging { opacity: 0.4; }
+    .team-drop-zone { transition: box-shadow 0.12s, background 0.12s; }
+    .team-drop-zone.drop-over {
+      box-shadow: 0 0 0 2px var(--cyan), 0 0 18px rgba(6, 182, 212, 0.35);
+      background: rgba(6, 182, 212, 0.07);
+    }
+    body.team-dragging .team-drop-zone { outline: 1px dashed var(--border-light); }
+
     /* Dropzone */
     .dropzone {
       border: 2px dashed var(--border-light);
@@ -4968,10 +4985,11 @@
       const memberAlertRoles = asArray(member.alertRoles);
 
       return `
-        <div style="background:var(--bg-panel);border:1px solid var(--border);border-radius:10px;padding:15px;">
+        <div class="team-member-card" data-member-id="${member.id}" style="background:var(--bg-panel);border:1px solid var(--border);border-radius:10px;padding:15px;">
           <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
             <div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                ${isAdmin() ? `<span class="member-drag-handle" draggable="true" data-drag-member="${member.id}" title="Arrastrá para mover a otra carpeta/área">⠿</span>` : ""}
                 <div style="font-size:16px;font-weight:800;">${member.name}</div>
                 <span class="area-pill" style="border-color:${areaMeta.color};color:#fff;">${areaMeta.icon} ${areaMeta.name}</span>
               </div>
@@ -5117,9 +5135,9 @@
           const members = group.isArea
             ? state.team.filter(m => (m.area || "") === group.id)
             : state.team.filter(m => (m.folderId || "") === group.id);
-          if (group.isVirtual && members.length === 0) return "";
+          if (group.isVirtual && members.length === 0 && !isAdmin()) return "";
           return `
-            <div class="folder-block" style="border-left:4px solid ${group.color || '#1886F0'};">
+            <div class="folder-block team-drop-zone" data-drop-group="${escapeHtmlAttr(group.id)}" data-drop-kind="${group.isArea ? 'area' : 'folder'}" style="border-left:4px solid ${group.color || '#1886F0'};">
               <div class="folder-header">
                 <div style="display:flex;align-items:center;gap:10px;">
                   <span style="font-size:18px;">${group.icon || '📁'}</span>
@@ -5136,12 +5154,74 @@
               <div class="folder-body">
                 ${members.length > 0
                   ? `<div class="grid-2">${members.map(member => renderTeamMemberCard(member)).join("")}</div>`
-                  : `<div style="font-size:12.5px;color:var(--text-dim);padding:6px 2px;">No hay integrantes asignados a ${group.name} todavía.</div>`}
+                  : `<div style="font-size:12.5px;color:var(--text-dim);padding:6px 2px;">No hay integrantes asignados a ${group.name} todavía.${isAdmin() ? ' Arrastrá a alguien acá para moverlo.' : ''}</div>`}
               </div>
             </div>
           `;
         }).join("")}
       `;
+    }
+
+    // ---- Drag & drop de integrantes entre carpetas / áreas (se puede repetir las veces que haga falta) ----
+    let draggedMemberId = null;
+    function clearTeamDropHighlight() {
+      document.querySelectorAll(".team-drop-zone.drop-over").forEach(z => z.classList.remove("drop-over"));
+    }
+    document.addEventListener("dragstart", (e) => {
+      const h = e.target.closest && e.target.closest("[data-drag-member]");
+      if (!h || !isAdmin()) return;
+      draggedMemberId = h.getAttribute("data-drag-member");
+      const card = h.closest(".team-member-card");
+      if (card) {
+        try { e.dataTransfer.setDragImage(card, 20, 20); } catch (_) {}
+        setTimeout(() => card.classList.add("dragging"), 0);
+      }
+      e.dataTransfer.effectAllowed = "move";
+      try { e.dataTransfer.setData("text/plain", draggedMemberId); } catch (_) {}
+      document.body.classList.add("team-dragging");
+    });
+    document.addEventListener("dragover", (e) => {
+      if (!draggedMemberId) return;
+      const zone = e.target.closest && e.target.closest(".team-drop-zone");
+      if (!zone) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      if (!zone.classList.contains("drop-over")) { clearTeamDropHighlight(); zone.classList.add("drop-over"); }
+    });
+    document.addEventListener("dragleave", (e) => {
+      const zone = e.target.closest && e.target.closest(".team-drop-zone");
+      if (zone && !zone.contains(e.relatedTarget)) zone.classList.remove("drop-over");
+    });
+    document.addEventListener("drop", (e) => {
+      if (!draggedMemberId) return;
+      const zone = e.target.closest && e.target.closest(".team-drop-zone");
+      if (!zone) return;
+      e.preventDefault();
+      const id = draggedMemberId;
+      draggedMemberId = null;
+      clearTeamDropHighlight();
+      document.body.classList.remove("team-dragging");
+      dropMemberOnGroup(id, zone.getAttribute("data-drop-group") || "", zone.getAttribute("data-drop-kind"));
+    });
+    document.addEventListener("dragend", () => {
+      draggedMemberId = null;
+      clearTeamDropHighlight();
+      document.body.classList.remove("team-dragging");
+      document.querySelectorAll(".team-member-card.dragging").forEach(c => c.classList.remove("dragging"));
+    });
+    function dropMemberOnGroup(memberId, groupId, kind) {
+      if (!isAdmin()) return;
+      const m = state.team.find(x => x.id === memberId);
+      if (!m) return;
+      if (kind === "area") {
+        if ((m.area || "") === groupId) return;
+        m.area = groupId;
+        commitSave(`${m.name} movido de área`);
+      } else {
+        if ((m.folderId || "") === groupId) return;
+        m.folderId = groupId;
+        commitSave(`${m.name} movido de carpeta`);
+      }
     }
 
     function setTeamGroupMode(mode) {
