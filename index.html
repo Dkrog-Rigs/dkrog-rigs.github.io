@@ -671,6 +671,83 @@
       .main-wrapper { margin-left: 68px; }
       .grid-2 { grid-template-columns: 1fr; }
     }
+
+    /* === SISTEMA DE ÁREAS, ROLES Y ALERTAS DE APROBACIÓN === */
+    .team-view-tabs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+      align-items: center;
+    }
+    .area-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(255,255,255,0.06);
+    }
+    .role-chip-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .role-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 7px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border: 1px solid var(--border-light);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      cursor: pointer;
+      user-select: none;
+      transition: all 0.14s ease;
+    }
+    .role-chip:hover {
+      border-color: var(--cyan);
+      color: #fff;
+    }
+    .role-chip.active {
+      background: rgba(24, 134, 240, 0.22);
+      border-color: #1886F0;
+      color: #fff;
+    }
+    .role-chip input[type="checkbox"] {
+      width: auto;
+      margin: 0;
+      accent-color: #1886F0;
+      cursor: pointer;
+    }
+    .alert-role-card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .alert-role-card.selected {
+      border-color: #10b981;
+      background: rgba(16, 185, 129, 0.08);
+    }
+    .approval-recipients-box {
+      background: rgba(16, 185, 129, 0.07);
+      border: 1px solid rgba(16, 185, 129, 0.35);
+      border-radius: 10px;
+      padding: 13px 15px;
+      margin-top: 14px;
+    }
   </style>
 </head>
 <body>
@@ -1182,6 +1259,32 @@
     // =========================================================================
     // 2. DATOS INICIALES PRECARGADOS
     // =========================================================================
+    const TEAM_AREAS = [
+      { id: "Area de Layout", name: "Área de Layout", color: "#f59e0b", icon: "📐" },
+      { id: "Area de Rigging", name: "Área de Rigging", color: "#1886F0", icon: "🦴" },
+      { id: "Area de Animacion", name: "Área de Animación", color: "#10b981", icon: "🎬" }
+    ];
+
+    const ALERT_ROLES = [
+      "Administrador / Director del Área de Rigging",
+      "Director de Animación",
+      "Director del Clip",
+      "Director del Layout",
+      "Supervisor de Animación",
+      "Supervisor de Layout",
+      "Animador"
+    ];
+
+    let teamGroupMode = "area";
+
+    function getTeamAreaMeta(areaId) {
+      return TEAM_AREAS.find(a => a.id === areaId) || { id: "", name: "Sin Área Asignada", color: "#64748b", icon: "👥" };
+    }
+
+    function escapeHtmlAttr(str) {
+      return String(str || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
     function buildDefaultState() {
       const rigFolders = [
         { id: "rf-prota", name: "Protagonistas Principales", color: "#1886F0" },
@@ -1395,10 +1498,10 @@
           }
         ],
         team: [
-          { id: "tm-1", name: "Martín Vega", email: "", role: "Lead Technical Director / Rigger", folderId: "tf-chars", capacityDays: 20000 },
-          { id: "tm-2", name: "Sofía Navarro", email: "", role: "Senior Character Rigger (Moho)", folderId: "tf-chars", capacityDays: 20000 },
-          { id: "tm-3", name: "Lucas Pereyra", email: "", role: "2D Rigger & Smart Bones Specialist", folderId: "tf-chars", capacityDays: 20000 },
-          { id: "tm-4", name: "Camila Rojas", email: "", role: "Props & Vehicle Rigger", folderId: "tf-props", capacityDays: 20000 }
+          { id: "tm-1", name: "Martín Vega", email: "", area: "Area de Rigging", alertRoles: ["Administrador / Director del Área de Rigging"], role: "Administrador / Director del Área de Rigging", folderId: "tf-chars", capacityDays: 20000 },
+          { id: "tm-2", name: "Sofía Navarro", email: "", area: "Area de Rigging", alertRoles: [], role: "Senior Character Rigger (Moho)", folderId: "tf-chars", capacityDays: 20000 },
+          { id: "tm-3", name: "Lucas Pereyra", email: "", area: "Area de Animacion", alertRoles: ["Animador"], role: "Animador", folderId: "tf-chars", capacityDays: 20000 },
+          { id: "tm-4", name: "Camila Rojas", email: "", area: "Area de Layout", alertRoles: ["Supervisor de Layout"], role: "Supervisor de Layout", folderId: "tf-props", capacityDays: 20000 }
         ],
         customTemplates: [
           {
@@ -1670,7 +1773,10 @@
       if (state.gmailAlertsEnabled === undefined) state.gmailAlertsEnabled = true;
 
       state.team.forEach(m => {
-        if (m && m.email === undefined) m.email = "";
+        if (!m) return;
+        if (m.email === undefined) m.email = "";
+        if (m.area === undefined) m.area = "";
+        m.alertRoles = asArray(m.alertRoles);
       });
 
       state.rigs.forEach(r => {
@@ -1681,6 +1787,25 @@
         r.layoutReviews = asArray(r.layoutReviews);
         r.history = asArray(r.history);
         r.comments = asArray(r.comments);
+        if (!r.approvalAlerts || typeof r.approvalAlerts !== "object") {
+          r.approvalAlerts = {
+            enabled: true,
+            roles: [],
+            memberIds: [],
+            extraEmails: "",
+            customMessage: "",
+            lastSentAt: "",
+            lastRecipients: []
+          };
+        } else {
+          if (r.approvalAlerts.enabled === undefined) r.approvalAlerts.enabled = true;
+          r.approvalAlerts.roles = asArray(r.approvalAlerts.roles);
+          r.approvalAlerts.memberIds = asArray(r.approvalAlerts.memberIds);
+          if (r.approvalAlerts.extraEmails === undefined) r.approvalAlerts.extraEmails = "";
+          if (r.approvalAlerts.customMessage === undefined) r.approvalAlerts.customMessage = "";
+          if (r.approvalAlerts.lastSentAt === undefined) r.approvalAlerts.lastSentAt = "";
+          r.approvalAlerts.lastRecipients = asArray(r.approvalAlerts.lastRecipients);
+        }
       });
     }
 
@@ -2886,7 +3011,8 @@
           <button class="subtab ${activeRigTab==='customs'?'active':''}" onclick="activeRigTab='customs';renderCurrentRoute()">3. Customs & Smart Bones (${(rig.customs||[]).length})</button>
           <button class="subtab ${activeRigTab==='stages'?'active':''}" onclick="activeRigTab='stages';renderCurrentRoute()">4. Etapas (14)</button>
           <button class="subtab ${activeRigTab==='layout'?'active':''}" onclick="activeRigTab='layout';renderCurrentRoute()">5. Observaciones (${(rig.layoutReviews||[]).length})</button>
-          <button class="subtab ${activeRigTab==='history'?'active':''}" onclick="activeRigTab='history';renderCurrentRoute()">6. Historial (${(rig.history||[]).length})</button>
+          <button class="subtab ${activeRigTab==='alerts'?'active':''}" onclick="activeRigTab='alerts';renderCurrentRoute()">6. 🔔 Alertas de Aprobación (${getRigApprovalRecipients(rig).length})</button>
+          <button class="subtab ${activeRigTab==='history'?'active':''}" onclick="activeRigTab='history';renderCurrentRoute()">7. Historial (${(rig.history||[]).length})</button>
         </div>
 
         <div id="rig-subtab-content"></div>
@@ -2898,6 +3024,7 @@
       else if (activeRigTab === "customs") renderRigCustomsTab(sub, rig, m);
       else if (activeRigTab === "stages") renderRigStagesTab(sub, rig);
       else if (activeRigTab === "layout") renderRigLayoutTab(sub, rig);
+      else if (activeRigTab === "alerts") renderRigAlertsTab(sub, rig);
       else renderRigHistoryTab(sub, rig);
     }
 
@@ -2951,6 +3078,23 @@
             <label>Observaciones Técnicas de Moho</label>
             <textarea id="ed-notes" ${(isAdmin() || canCommentObservations()) ? "" : "disabled"} oninput="markDirty()">${rig.notes || ""}</textarea>
           </div>
+          ${(() => {
+            const recs = getRigApprovalRecipients(rig);
+            const cfg = rig.approvalAlerts || { enabled: true };
+            return `
+              <div style="margin-top:14px;padding:12px 14px;border-radius:10px;border:1px solid ${cfg.enabled && recs.length ? 'rgba(16,185,129,0.4)' : 'var(--border)'};background:${cfg.enabled && recs.length ? 'rgba(16,185,129,0.07)' : 'var(--bg-card)'};display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+                <div style="font-size:12.5px;">
+                  <strong>🔔 Alerta Automática al Aprobar este Rig:</strong>
+                  ${cfg.enabled
+                    ? (recs.length
+                        ? `<span style="color:var(--green);font-weight:700;">Activa (${recs.length} destinatario${recs.length===1?'':'s'} configurado${recs.length===1?'':'s'})</span>`
+                        : `<span style="color:var(--yellow);">Sin destinatarios configurados aún</span>`)
+                    : `<span style="color:var(--text-muted);">Desactivada manualmente para esta tarea</span>`}
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" onclick="activeRigTab='alerts';renderCurrentRoute()">🔔 Configurar Alertas de Aprobación</button>
+              </div>
+            `;
+          })()}
           ${isAdmin()
             ? `<div style="display:flex;justify-content:flex-end;margin-top:14px;"><button class="btn btn-save" onclick="saveRigGeneral('${rig.id}')">💾 Guardar Datos Generales</button></div>`
             : (canCommentObservations()
@@ -2990,6 +3134,7 @@
         return;
       }
       const prevAssigneeId = rig.assigneeId || "";
+      const prevStatus = rig.status;
       const nextAssigneeId = document.getElementById("ed-assignee").value;
       rig.name = document.getElementById("ed-name").value.trim() || rig.name;
       rig.category = document.getElementById("ed-category").value;
@@ -3005,6 +3150,9 @@
       commitSave(`Datos generales de ${rig.name} guardados`);
       if (nextAssigneeId && nextAssigneeId !== prevAssigneeId) {
         sendGmailAssignmentAlert(rig, "Tarea reasignada");
+      }
+      if (newStatus === "aprobado" && prevStatus !== "aprobado") {
+        sendGmailRigApprovedAlert(rig, false);
       }
     }
 
@@ -3456,13 +3604,305 @@
         renderCurrentRoute();
         return;
       }
+      const prevStatus = rig.status;
       rig.stages[idx][field] = val;
       if (rig.stages.every(s => s.status === "aprobada")) rig.status = "aprobado";
       else if (rig.stages.some(s => s.status === "bloqueada")) rig.status = "bloqueado";
       else if (rig.stages.some(s => s.status === "en revisión")) rig.status = "en revisión";
       else if (rig.stages.some(s => s.status === "en progreso" || s.status === "aprobada")) rig.status = "en progreso";
       markDirty();
+      if (rig.status === "aprobado" && prevStatus !== "aprobado") {
+        sendGmailRigApprovedAlert(rig, false);
+      }
       renderCurrentRoute();
+    }
+
+    function ensureRigApprovalAlerts(rig) {
+      if (!rig.approvalAlerts || typeof rig.approvalAlerts !== "object") {
+        rig.approvalAlerts = {
+          enabled: true,
+          roles: [],
+          memberIds: [],
+          extraEmails: "",
+          customMessage: "",
+          lastSentAt: "",
+          lastRecipients: []
+        };
+      }
+      rig.approvalAlerts.roles = asArray(rig.approvalAlerts.roles);
+      rig.approvalAlerts.memberIds = asArray(rig.approvalAlerts.memberIds);
+      if (rig.approvalAlerts.extraEmails === undefined) rig.approvalAlerts.extraEmails = "";
+      if (rig.approvalAlerts.customMessage === undefined) rig.approvalAlerts.customMessage = "";
+      return rig.approvalAlerts;
+    }
+
+    function getRigApprovalRecipients(rig) {
+      if (!rig) return [];
+      const cfg = ensureRigApprovalAlerts(rig);
+      const map = new Map(); // emailLower -> { email, name, sources: Set }
+
+      const addEntry = (email, name, source) => {
+        const clean = String(email || "").trim();
+        if (!clean || !clean.includes("@")) return;
+        const key = clean.toLowerCase();
+        if (!map.has(key)) {
+          map.set(key, { email: clean, name: name || clean, sources: new Set() });
+        }
+        if (source) map.get(key).sources.add(source);
+      };
+
+      // 1. Por roles seleccionados manualmente en esta tarea
+      (state.team || []).forEach(member => {
+        const mRoles = asArray(member.alertRoles);
+        const matchedRoles = mRoles.filter(r => cfg.roles.includes(r));
+        if (matchedRoles.length > 0 && member.email) {
+          matchedRoles.forEach(r => addEntry(member.email, member.name, r));
+        }
+      });
+
+      // 2. Por personas seleccionadas manualmente en esta tarea
+      (cfg.memberIds || []).forEach(mid => {
+        const member = (state.team || []).find(m => m.id === mid);
+        if (member && member.email) {
+          addEntry(member.email, member.name, "Selección manual");
+        }
+      });
+
+      // 3. Correos manuales adicionales
+      String(cfg.extraEmails || "").split(/[,;\n]+/).map(s => s.trim()).filter(Boolean).forEach(em => {
+        addEntry(em, em, "Correo manual");
+      });
+
+      return Array.from(map.values()).map(x => ({
+        email: x.email,
+        name: x.name,
+        sources: Array.from(x.sources)
+      }));
+    }
+
+    function renderRigAlertsTab(el, rig) {
+      const cfg = ensureRigApprovalAlerts(rig);
+      const dis = isAdmin() ? "" : "disabled";
+      const recipients = getRigApprovalRecipients(rig);
+      const teamByArea = [
+        ...TEAM_AREAS,
+        { id: "", name: "Sin Área Asignada", color: "#64748b", icon: "👥" }
+      ];
+
+      el.innerHTML = `
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title">🔔 Sistema de Alertas Automáticas al Aprobar el Rig</div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">
+                Configurá manualmente dentro de esta tarea quiénes recibirán el mail automático cuando <strong>${rig.name}</strong> pase a estado <strong>aprobado</strong>.
+              </div>
+            </div>
+            ${isAdmin() ? `
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-primary btn-sm" onclick="triggerManualRigApprovalAlert('${rig.id}')">📧 Enviar Alerta de Aprobación Ahora</button>
+                <button type="button" class="btn btn-save btn-sm" onclick="saveRigApprovalAlerts('${rig.id}')">💾 Guardar Alertas</button>
+              </div>
+            ` : ""}
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:12px 14px;border-radius:10px;background:var(--bg-card);border:1px solid var(--border);margin-bottom:16px;">
+            <label style="display:flex;align-items:center;gap:10px;cursor:${isAdmin() ? 'pointer' : 'default'};font-weight:700;font-size:13.5px;margin:0;">
+              <input type="checkbox" id="rig-alert-enabled" ${cfg.enabled ? "checked" : ""} ${dis} onchange="toggleRigAlertEnabled('${rig.id}', this.checked)" style="width:17px;height:17px;accent-color:#10b981;" />
+              <span>Enviar mail automáticamente cuando el estado de este rig pase a <strong style="color:var(--green);">APROBADO</strong></span>
+            </label>
+            <span class="badge ${rig.status === 'aprobado' ? 'st-aprobado' : 'st-revision'}">Estado actual: ${rig.status}</span>
+          </div>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+            <div style="font-weight:800;font-size:14px;">1. Seleccionar Roles a Notificar (manual para este rig)</div>
+            ${isAdmin() ? `
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn btn-sm" onclick="selectAllRigAlertRoles('${rig.id}', true)">✅ Seleccionar todos los roles</button>
+                <button type="button" class="btn btn-sm" onclick="selectAllRigAlertRoles('${rig.id}', false)">🧹 Limpiar roles</button>
+              </div>
+            ` : ""}
+          </div>
+
+          <div class="grid-2" style="margin-bottom:18px;">
+            ${ALERT_ROLES.map((roleName, rIdx) => {
+              const isChecked = cfg.roles.includes(roleName);
+              const membersWithRole = (state.team || []).filter(m => asArray(m.alertRoles).includes(roleName));
+              const withEmail = membersWithRole.filter(m => (m.email || "").trim().includes("@"));
+              const withoutEmail = membersWithRole.filter(m => !(m.email || "").trim().includes("@"));
+              return `
+                <label class="alert-role-card ${isChecked ? 'selected' : ''}" style="cursor:${isAdmin() ? 'pointer' : 'default'};">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                    <div style="display:flex;align-items:center;gap:8px;">
+                      <input type="checkbox" ${isChecked ? "checked" : ""} ${dis} onchange="toggleRigAlertRole('${rig.id}', ${rIdx}, this.checked)" style="width:16px;height:16px;accent-color:#10b981;" />
+                      <strong style="font-size:13px;">${roleName}</strong>
+                    </div>
+                    <span class="nav-badge">${withEmail.length} mail${withEmail.length === 1 ? '' : 's'}</span>
+                  </div>
+                  <div style="font-size:11.5px;color:var(--text-muted);padding-left:24px;">
+                    ${membersWithRole.length === 0
+                      ? `<span style="color:var(--text-dim);">Nadie tiene este rol asignado aún en la pestaña Equipo.</span>`
+                      : membersWithRole.map(m => `
+                          <span style="display:inline-block;margin-right:8px;">
+                            ${m.name} ${m.email ? `<span style="color:var(--cyan);">(${m.email})</span>` : `<span style="color:var(--yellow);">(sin mail)</span>`}
+                          </span>
+                        `).join("")}
+                    ${withoutEmail.length > 0 ? `<div style="color:var(--yellow);margin-top:2px;">⚠️ Falta cargar mail en Equipo para ${withoutEmail.map(m => m.name).join(", ")}.</div>` : ""}
+                  </div>
+                </label>
+              `;
+            }).join("")}
+          </div>
+
+          <div style="font-weight:800;font-size:14px;margin-bottom:8px;">2. Selección Manual de Personas Específicas del Equipo (por Área)</div>
+          <p style="font-size:12px;color:var(--text-muted);margin-bottom:12px;">
+            Además de los roles globales de arriba, podés tildar manualmente personas puntuales (por ejemplo, animadores o supervisores específicos de este clip/rig).
+          </p>
+
+          <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:18px;">
+            ${teamByArea.map(area => {
+              const areaMembers = (state.team || []).filter(m => (m.area || "") === area.id);
+              if (areaMembers.length === 0) return "";
+              return `
+                <div style="background:var(--bg-card);border:1px solid var(--border);border-left:4px solid ${area.color};border-radius:10px;padding:12px;">
+                  <div style="font-weight:700;font-size:13px;margin-bottom:8px;">${area.icon} ${area.name} <span class="nav-badge">${areaMembers.length}</span></div>
+                  <div class="role-chip-grid">
+                    ${areaMembers.map(member => {
+                      const checked = cfg.memberIds.includes(member.id);
+                      const roleTag = asArray(member.alertRoles).length ? asArray(member.alertRoles).join(", ") : (member.role || "Sin rol");
+                      return `
+                        <label class="role-chip ${checked ? 'active' : ''}" title="${escapeHtmlAttr(roleTag)}">
+                          <input type="checkbox" ${checked ? "checked" : ""} ${dis} onchange="toggleRigAlertMember('${rig.id}', '${member.id}', this.checked)" />
+                          <span><strong>${member.name}</strong></span>
+                          <span style="font-size:10.5px;color:${member.email ? 'var(--cyan)' : 'var(--yellow)'};">${member.email || 'sin mail'}</span>
+                        </label>
+                      `;
+                    }).join("")}
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+
+          <div class="form-grid">
+            <div class="form-group">
+              <label>3. Correos manuales adicionales (opcional, separados por coma)</label>
+              <input type="text" id="rig-alert-extra-emails" value="${escapeHtmlAttr(cfg.extraEmails || '')}" ${dis} placeholder="ej: director@estudio.com, animador@gmail.com" oninput="markDirty()" />
+            </div>
+            <div class="form-group">
+              <label>4. Mensaje adicional para el correo de aprobación (opcional)</label>
+              <input type="text" id="rig-alert-custom-msg" value="${escapeHtmlAttr(cfg.customMessage || '')}" ${dis} placeholder="Ej: Ya está subido el .moho final en Drive listo para animar." oninput="markDirty()" />
+            </div>
+          </div>
+
+          <div class="approval-recipients-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+              <strong style="font-size:13.5px;color:#fff;">📬 Destinatarios finales que recibirán la alerta (${recipients.length})</strong>
+              ${cfg.lastSentAt ? `<span style="font-size:11.5px;color:var(--green);">Último envío: ${cfg.lastSentAt} (${(cfg.lastRecipients || []).length} correos)</span>` : ""}
+            </div>
+            ${recipients.length > 0
+              ? `<div style="display:flex;flex-wrap:wrap;gap:6px;">
+                  ${recipients.map(r => `
+                    <span class="subtask-chip" style="border-color:rgba(16,185,129,0.45);">
+                      <strong>${r.name}</strong>
+                      <span style="color:var(--cyan);">${r.email}</span>
+                      <span style="font-size:10.5px;color:var(--text-muted);">[${r.sources.join(" · ")}]</span>
+                    </span>
+                  `).join("")}
+                </div>`
+              : `<div style="font-size:12px;color:var(--yellow);">⚠️ Todavía no hay destinatarios con correo válido seleccionados para este rig. Marcá los roles o personas arriba y asegurate de cargar sus mails en la pestaña Equipo.</div>`}
+          </div>
+
+          ${isAdmin() ? `
+            <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:14px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-primary" onclick="triggerManualRigApprovalAlert('${rig.id}')">📧 Enviar Alerta de Aprobación Ahora</button>
+              <button type="button" class="btn btn-save" onclick="saveRigApprovalAlerts('${rig.id}')">💾 Guardar Configuración de Alertas</button>
+            </div>
+          ` : ""}
+        </div>
+      `;
+    }
+
+    function toggleRigAlertEnabled(rigId, enabled) {
+      if (!isAdmin()) return;
+      const rig = state.rigs.find(r => r.id === rigId);
+      if (!rig) return;
+      const cfg = ensureRigApprovalAlerts(rig);
+      cfg.enabled = !!enabled;
+      commitSave(`Alerta de aprobación ${cfg.enabled ? "activada" : "desactivada"} en ${rig.name}`);
+    }
+
+    function toggleRigAlertRole(rigId, roleIdx, checked) {
+      if (!isAdmin()) return;
+      const rig = state.rigs.find(r => r.id === rigId);
+      const roleName = ALERT_ROLES[roleIdx];
+      if (!rig || !roleName) return;
+      const cfg = ensureRigApprovalAlerts(rig);
+      if (checked) {
+        if (!cfg.roles.includes(roleName)) cfg.roles.push(roleName);
+      } else {
+        cfg.roles = cfg.roles.filter(r => r !== roleName);
+      }
+      commitSave(`Roles de alerta actualizados en ${rig.name}`);
+    }
+
+    function selectAllRigAlertRoles(rigId, selectAll) {
+      if (!isAdmin()) return;
+      const rig = state.rigs.find(r => r.id === rigId);
+      if (!rig) return;
+      const cfg = ensureRigApprovalAlerts(rig);
+      cfg.roles = selectAll ? [...ALERT_ROLES] : [];
+      commitSave(selectAll ? `Todos los roles activados en ${rig.name}` : `Roles limpiados en ${rig.name}`);
+    }
+
+    function toggleRigAlertMember(rigId, memberId, checked) {
+      if (!isAdmin()) return;
+      const rig = state.rigs.find(r => r.id === rigId);
+      if (!rig) return;
+      const cfg = ensureRigApprovalAlerts(rig);
+      if (checked) {
+        if (!cfg.memberIds.includes(memberId)) cfg.memberIds.push(memberId);
+      } else {
+        cfg.memberIds = cfg.memberIds.filter(id => id !== memberId);
+      }
+      commitSave(`Destinatarios actualizados en ${rig.name}`);
+    }
+
+    function saveRigApprovalAlerts(rigId) {
+      if (!isAdmin()) return;
+      const rig = state.rigs.find(r => r.id === rigId);
+      if (!rig) return;
+      const cfg = ensureRigApprovalAlerts(rig);
+      const enEl = document.getElementById("rig-alert-enabled");
+      const exEl = document.getElementById("rig-alert-extra-emails");
+      const msgEl = document.getElementById("rig-alert-custom-msg");
+      if (enEl) cfg.enabled = !!enEl.checked;
+      if (exEl) cfg.extraEmails = exEl.value.trim();
+      if (msgEl) cfg.customMessage = msgEl.value.trim();
+      rig.history.unshift({
+        date: new Date().toLocaleString(),
+        action: `Configuración de alertas de aprobación guardada (${getRigApprovalRecipients(rig).length} destinatarios)`
+      });
+      commitSave(`Alertas de aprobación de ${rig.name} guardadas`);
+    }
+
+    function triggerManualRigApprovalAlert(rigId) {
+      if (!isAdmin()) return;
+      const rig = state.rigs.find(r => r.id === rigId);
+      if (!rig) return;
+      // Guardar primero los campos de texto si están abiertos
+      const exEl = document.getElementById("rig-alert-extra-emails");
+      const msgEl = document.getElementById("rig-alert-custom-msg");
+      const cfg = ensureRigApprovalAlerts(rig);
+      if (exEl) cfg.extraEmails = exEl.value.trim();
+      if (msgEl) cfg.customMessage = msgEl.value.trim();
+
+      if (rig.status !== "aprobado") {
+        if (!confirm(`El rig "${rig.name}" actualmente está en estado "${rig.status}" (no "aprobado"). ¿Querés enviar la alerta de aprobación manualmente igual?`)) {
+          return;
+        }
+      }
+      sendGmailRigApprovedAlert(rig, true);
     }
 
     function renderRigLayoutTab(el, rig) {
@@ -4519,92 +4959,184 @@
       `;
     }
 
-    function renderTeam(el) {
-      const foldersToRender = [...(state.teamFolders || []), { id: "", name: "Equipo General (Sin carpeta)", color: "#64748b", isVirtual: true }];
-      el.innerHTML = `
-        ${isAdmin() ? `
-          <div class="grid-2">
-            <div class="panel">
-              <div class="panel-title" style="margin-bottom:10px;">📁 Crear Carpeta / Célula de Equipo</div>
-              <form onsubmit="createTeamFolder(event)" style="display:flex;gap:8px;flex-wrap:wrap;">
-                <input type="text" id="new-tf-name" placeholder="Ej: Equipo Personajes Episodio 2..." required style="flex:1;" />
-                <input type="color" id="new-tf-color" value="#10b981" style="width:40px;height:36px;padding:2px;" />
-                <button type="submit" class="btn btn-primary">+ Crear Carpeta Equipo</button>
-              </form>
+    function renderTeamMemberCard(member) {
+      const allAssigned = state.rigs.filter(r => r.assigneeId === member.id);
+      const active = allAssigned.filter(r => r.status !== "aprobado");
+      const done = allAssigned.filter(r => r.status === "aprobado");
+      const pendingDays = active.reduce((a, r) => a + calcRigMetrics(r).totalEstDays, 0);
+      const areaMeta = getTeamAreaMeta(member.area);
+      const memberAlertRoles = asArray(member.alertRoles);
+
+      return `
+        <div style="background:var(--bg-panel);border:1px solid var(--border);border-radius:10px;padding:15px;">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div style="font-size:16px;font-weight:800;">${member.name}</div>
+                <span class="area-pill" style="border-color:${areaMeta.color};color:#fff;">${areaMeta.icon} ${areaMeta.name}</span>
+              </div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">${member.role || (memberAlertRoles.length ? memberAlertRoles.join(" · ") : "Sin rol descriptivo")}</div>
             </div>
-            <div class="panel">
-              <div class="panel-title" style="margin-bottom:10px;">👤 Agregar Nuevo Miembro al Equipo</div>
-              <form onsubmit="addTeamMember(event)" style="display:flex;gap:8px;flex-wrap:wrap;">
-                <input type="text" id="tm-new-name" placeholder="Nombre..." required />
-                <input type="email" id="tm-new-email" placeholder="Gmail (para alertas)..." />
-                <input type="text" id="tm-new-role" placeholder="Rol..." required />
-                <select id="tm-new-folder">
-                  <option value="">Equipo General</option>
-                  ${(state.teamFolders || []).map(f => `<option value="${f.id}">📁 ${f.name}</option>`).join("")}
-                </select>
-                <input type="number" id="tm-new-cap" value="20" min="5" max="20000" style="width:85px;" />
-                <button type="submit" class="btn btn-primary">+ Agregar</button>
-              </form>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <span class="badge st-aprobado">Activo</span>
+              ${isAdmin() ? `<button class="btn btn-sm btn-danger" onclick="deleteTeamMember('${member.id}')">🗑️ Eliminar</button>` : ""}
             </div>
           </div>
+
+          ${isAdmin() ? `
+            <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;font-size:12px;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span style="color:var(--text-muted);">🏢 Área:</span>
+                <select onchange="updateMemberArea('${member.id}', this.value)" style="padding:4px 8px;font-size:12px;">
+                  <option value="">Sin Área</option>
+                  ${TEAM_AREAS.map(a => `<option value="${a.id}" ${member.area===a.id?"selected":""}>${a.icon} ${a.name}</option>`).join("")}
+                </select>
+                <span style="color:var(--text-muted);margin-left:4px;">📁 Carpeta:</span>
+                <select onchange="moveMemberToFolder('${member.id}', this.value)" style="padding:4px 8px;font-size:12px;">
+                  <option value="">Equipo General</option>
+                  ${(state.teamFolders || []).map(tf => `<option value="${tf.id}" ${member.folderId===tf.id?"selected":""}>📁 ${tf.name}</option>`).join("")}
+                </select>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span style="color:var(--text-muted);">📧 Mail:</span>
+                <input type="email" value="${escapeHtmlAttr(member.email || '')}" placeholder="correo@gmail.com" onchange="updateMemberEmail('${member.id}', this.value)" style="padding:5px 9px;font-size:12px;flex:1;min-width:190px;" />
+              </div>
+              <div style="margin-top:2px;">
+                <div style="color:var(--text-muted);font-size:11.5px;margin-bottom:4px;">🎭 Roles para Alertas (asignación manual):</div>
+                <div class="role-chip-grid">
+                  ${ALERT_ROLES.map((roleName, rIdx) => {
+                    const hasRole = memberAlertRoles.includes(roleName);
+                    return `
+                      <label class="role-chip ${hasRole ? 'active' : ''}">
+                        <input type="checkbox" ${hasRole ? "checked" : ""} onchange="toggleMemberAlertRole('${member.id}', ${rIdx}, this.checked)" />
+                        <span>${roleName}</span>
+                      </label>
+                    `;
+                  }).join("")}
+                </div>
+              </div>
+            </div>
+          ` : `
+            ${member.email ? `<div style="margin-top:6px;font-size:11.5px;color:var(--cyan);">📧 ${member.email}</div>` : ""}
+            ${memberAlertRoles.length ? `<div class="role-chip-grid" style="margin-top:8px;">${memberAlertRoles.map(r => `<span class="role-chip active" style="cursor:default;">🎭 ${r}</span>`).join("")}</div>` : ""}
+          `}
+
+          <div style="display:flex;gap:16px;margin:11px 0;font-size:12.5px;">
+            <span>Asignados: <strong>${allAssigned.length}</strong></span>
+            <span>Pendientes: <strong>${active.length}</strong> (${pendingDays.toFixed(1)}d)</span>
+            <span>Terminados: <strong style="color:var(--green)">${done.length}</strong></span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${active.map(r => `<a href="#/rig/${r.id}" class="badge ${complexityClass(r.complexity)}" style="text-decoration:none;">${r.name} (${calcRigMetrics(r).totalEstDays}d)</a>`).join("") || `<span style="font-size:12px;color:var(--text-dim);">Sin rigs activos</span>`}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderTeam(el) {
+      const areasToRender = [
+        ...TEAM_AREAS.map(a => ({ id: a.id, name: a.name, color: a.color, icon: a.icon, isArea: true })),
+        { id: "", name: "Sin Área Asignada", color: "#64748b", icon: "👥", isArea: true, isVirtual: true }
+      ];
+      const foldersToRender = [
+        ...(state.teamFolders || []).map(f => ({ ...f, icon: "📁", isArea: false })),
+        { id: "", name: "Equipo General (Sin carpeta)", color: "#64748b", icon: "📁", isArea: false, isVirtual: true }
+      ];
+      const groupsToRender = teamGroupMode === "area" ? areasToRender : foldersToRender;
+
+      el.innerHTML = `
+        ${isAdmin() ? `
+          <div class="panel" style="margin-bottom:14px;">
+            <div class="panel-title" style="margin-bottom:10px;">👤 Agregar Nuevo Miembro al Equipo</div>
+            <form onsubmit="addTeamMember(event)">
+              <div class="form-grid">
+                <div class="form-group">
+                  <label>Nombre completo *</label>
+                  <input type="text" id="tm-new-name" placeholder="Ej: Ana García..." required />
+                </div>
+                <div class="form-group">
+                  <label>Mail (para alertas automáticas)</label>
+                  <input type="email" id="tm-new-email" placeholder="correo@gmail.com" />
+                </div>
+                <div class="form-group">
+                  <label>Área *</label>
+                  <select id="tm-new-area" required>
+                    ${TEAM_AREAS.map(a => `<option value="${a.id}">${a.icon} ${a.name}</option>`).join("")}
+                    <option value="">Sin Área</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label>Carpeta / Célula (opcional)</label>
+                  <select id="tm-new-folder">
+                    <option value="">Equipo General</option>
+                    ${(state.teamFolders || []).map(f => `<option value="${f.id}">📁 ${f.name}</option>`).join("")}
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label>Rol / Puesto descriptivo (opcional)</label>
+                  <input type="text" id="tm-new-role" placeholder="Ej: Senior Rigger / Animador 2D..." />
+                </div>
+                <div class="form-group">
+                  <label>Capacidad (jornadas)</label>
+                  <input type="number" id="tm-new-cap" value="20" min="5" max="20000" />
+                </div>
+              </div>
+              <div style="margin-top:12px;">
+                <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:6px;font-weight:700;">🎭 Asignar Roles de Alerta (manual):</label>
+                <div class="role-chip-grid">
+                  ${ALERT_ROLES.map((roleName, idx) => `
+                    <label class="role-chip">
+                      <input type="checkbox" class="tm-new-alert-role" value="${escapeHtmlAttr(roleName)}" onchange="this.parentElement.classList.toggle('active', this.checked)" />
+                      <span>${roleName}</span>
+                    </label>
+                  `).join("")}
+                </div>
+              </div>
+              <div style="display:flex;justify-content:flex-end;margin-top:12px;">
+                <button type="submit" class="btn btn-primary">+ Agregar Miembro al Equipo</button>
+              </div>
+            </form>
+          </div>
+          <div class="panel" style="margin-bottom:14px;">
+            <div class="panel-title" style="margin-bottom:10px;">📁 Crear Carpeta / Célula Adicional de Equipo</div>
+            <form onsubmit="createTeamFolder(event)" style="display:flex;gap:8px;flex-wrap:wrap;">
+              <input type="text" id="new-tf-name" placeholder="Ej: Equipo Personajes Episodio 2..." required style="flex:1;" />
+              <input type="color" id="new-tf-color" value="#10b981" style="width:40px;height:36px;padding:2px;" />
+              <button type="submit" class="btn btn-primary">+ Crear Carpeta Equipo</button>
+            </form>
+          </div>
         ` : ""}
-        ${foldersToRender.map(folder => {
-          const members = state.team.filter(m => (m.folderId || "") === folder.id);
-          if (folder.isVirtual && members.length === 0) return "";
+
+        <div class="team-view-tabs">
+          <span style="font-size:12.5px;color:var(--text-muted);font-weight:700;">Agrupar equipo por:</span>
+          <button type="button" class="btn btn-sm ${teamGroupMode==='area' ? 'btn-primary' : ''}" onclick="setTeamGroupMode('area')">🏢 Áreas (Layout · Rigging · Animación)</button>
+          <button type="button" class="btn btn-sm ${teamGroupMode==='folder' ? 'btn-primary' : ''}" onclick="setTeamGroupMode('folder')">📁 Carpetas / Células</button>
+        </div>
+
+        ${groupsToRender.map(group => {
+          const members = group.isArea
+            ? state.team.filter(m => (m.area || "") === group.id)
+            : state.team.filter(m => (m.folderId || "") === group.id);
+          if (group.isVirtual && members.length === 0) return "";
           return `
-            <div class="folder-block" style="border-left:4px solid ${folder.color || '#1886F0'};">
+            <div class="folder-block" style="border-left:4px solid ${group.color || '#1886F0'};">
               <div class="folder-header">
                 <div style="display:flex;align-items:center;gap:10px;">
-                  <span style="font-size:18px;">📁</span>
-                  <strong style="font-size:15.5px;">${folder.name}</strong>
-                  <span class="nav-badge">${members.length} integrantes</span>
+                  <span style="font-size:18px;">${group.icon || '📁'}</span>
+                  <strong style="font-size:15.5px;">${group.name}</strong>
+                  <span class="nav-badge">${members.length} integrante${members.length === 1 ? '' : 's'}</span>
                 </div>
-                ${isAdmin() && !folder.isVirtual ? `
+                ${isAdmin() && !group.isArea && !group.isVirtual ? `
                   <div style="display:flex;gap:6px;">
-                    <button class="btn btn-sm" onclick="renameTeamFolder('${folder.id}')">✏️ Renombrar</button>
-                    <button class="btn btn-sm btn-danger" onclick="deleteTeamFolder('${folder.id}')">🗑️ Eliminar Carpeta</button>
+                    <button class="btn btn-sm" onclick="renameTeamFolder('${group.id}')">✏️ Renombrar</button>
+                    <button class="btn btn-sm btn-danger" onclick="deleteTeamFolder('${group.id}')">🗑️ Eliminar Carpeta</button>
                   </div>
                 ` : ""}
               </div>
               <div class="folder-body">
-                <div class="grid-2">
-                  ${members.map(member => {
-                    const allAssigned = state.rigs.filter(r => r.assigneeId === member.id);
-                    const active = allAssigned.filter(r => r.status !== "aprobado");
-                    const done = allAssigned.filter(r => r.status === "aprobado");
-                    const pendingDays = active.reduce((a, r) => a + calcRigMetrics(r).totalEstDays, 0);
-                    return `
-                      <div style="background:var(--bg-panel);border:1px solid var(--border);border-radius:10px;padding:15px;">
-                        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
-                          <div><div style="font-size:16px;font-weight:800;">${member.name}</div><div style="font-size:12px;color:var(--text-muted);">${member.role}</div></div>
-                          <div style="display:flex;gap:6px;align-items:center;">
-                            <span class="badge st-aprobado">Activo</span>
-                            ${isAdmin() ? `<button class="btn btn-sm btn-danger" onclick="deleteTeamMember('${member.id}')">🗑️ Eliminar</button>` : ""}
-                          </div>
-                        </div>
-                        ${isAdmin() ? `
-                          <div style="margin-top:8px;display:flex;align-items:center;gap:6px;font-size:12px;flex-wrap:wrap;">
-                            <span style="color:var(--text-muted);">Carpeta:</span>
-                            <select onchange="moveMemberToFolder('${member.id}', this.value)" style="padding:3px 7px;font-size:12px;">
-                              <option value="">Equipo General</option>
-                              ${(state.teamFolders || []).map(tf => `<option value="${tf.id}" ${member.folderId===tf.id?"selected":""}>📁 ${tf.name}</option>`).join("")}
-                            </select>
-                            <span style="color:var(--text-muted);margin-left:4px;">📧 Gmail:</span>
-                            <input type="email" value="${member.email || ''}" placeholder="correo@gmail.com" onchange="updateMemberEmail('${member.id}', this.value)" style="padding:3px 8px;font-size:12px;flex:1;min-width:165px;" />
-                          </div>
-                        ` : (member.email ? `<div style="margin-top:6px;font-size:11.5px;color:var(--cyan);">📧 ${member.email}</div>` : "")}
-                        <div style="display:flex;gap:16px;margin:11px 0;font-size:12.5px;">
-                          <span>Asignados: <strong>${allAssigned.length}</strong></span>
-                          <span>Pendientes: <strong>${active.length}</strong> (${pendingDays.toFixed(1)}d)</span>
-                          <span>Terminados: <strong style="color:var(--green)">${done.length}</strong></span>
-                        </div>
-                        <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                          ${active.map(r => `<a href="#/rig/${r.id}" class="badge ${complexityClass(r.complexity)}" style="text-decoration:none;">${r.name} (${calcRigMetrics(r).totalEstDays}d)</a>`).join("") || `<span style="font-size:12px;color:var(--text-dim);">Sin rigs activos</span>`}
-                        </div>
-                      </div>
-                    `;
-                  }).join("")}
-                </div>
+                ${members.length > 0
+                  ? `<div class="grid-2">${members.map(member => renderTeamMemberCard(member)).join("")}</div>`
+                  : `<div style="font-size:12.5px;color:var(--text-dim);padding:6px 2px;">No hay integrantes asignados a ${group.name} todavía.</div>`}
               </div>
             </div>
           `;
@@ -4612,17 +5144,68 @@
       `;
     }
 
+    function setTeamGroupMode(mode) {
+      teamGroupMode = mode === "folder" ? "folder" : "area";
+      renderCurrentRoute();
+    }
     function createTeamFolder(e) { e.preventDefault(); if (!isAdmin()) return; state.teamFolders.push({ id: "tf-" + Date.now(), name: document.getElementById("new-tf-name").value.trim(), color: document.getElementById("new-tf-color").value }); commitSave("Carpeta de equipo creada"); }
     function renameTeamFolder(id) { if (!isAdmin()) return; const f = state.teamFolders.find(x => x.id === id); const n = prompt("Nuevo nombre:", f?.name); if (f && n?.trim()) { f.name = n.trim(); commitSave("Carpeta renombrada"); } }
     function deleteTeamFolder(id) { if (!isAdmin()) return; const f = state.teamFolders.find(x => x.id === id); if (f && confirm(`¿Eliminar carpeta "${f.name}"?`)) { state.teamFolders = state.teamFolders.filter(x => x.id !== id); state.team.forEach(m => { if (m.folderId === id) m.folderId = ""; }); commitSave("Carpeta eliminada"); } }
     function moveMemberToFolder(id, fid) { if (!isAdmin()) return; const m = state.team.find(x => x.id === id); if (m) { m.folderId = fid; commitSave("Miembro movido"); } }
+    function updateMemberArea(id, areaId) {
+      if (!isAdmin()) return;
+      const m = state.team.find(x => x.id === id);
+      if (m) { m.area = areaId; commitSave(`Área de ${m.name} actualizada`); }
+    }
+    function toggleMemberAlertRole(id, roleIdx, checked) {
+      if (!isAdmin()) return;
+      const m = state.team.find(x => x.id === id);
+      const roleName = ALERT_ROLES[roleIdx];
+      if (!m || !roleName) return;
+      m.alertRoles = asArray(m.alertRoles);
+      if (checked) {
+        if (!m.alertRoles.includes(roleName)) m.alertRoles.push(roleName);
+      } else {
+        m.alertRoles = m.alertRoles.filter(r => r !== roleName);
+      }
+      commitSave(`Roles de ${m.name} actualizados`);
+    }
     function updateMemberEmail(id, val) {
       if (!isAdmin()) return;
       const m = state.team.find(x => x.id === id);
       if (m) { m.email = val.trim(); commitSave(`Correo de ${m.name} actualizado`); }
     }
-    function addTeamMember(e) { e.preventDefault(); if (!isAdmin()) return; state.team.push({ id: "tm-" + Date.now(), name: document.getElementById("tm-new-name").value.trim(), email: (document.getElementById("tm-new-email")?.value || "").trim(), role: document.getElementById("tm-new-role").value.trim(), folderId: document.getElementById("tm-new-folder").value, capacityDays: Number(document.getElementById("tm-new-cap").value) || 20 }); commitSave("Miembro añadido"); }
-    function deleteTeamMember(id) { if (!isAdmin()) return; const m = state.team.find(x => x.id === id); if (m && confirm(`¿Eliminar a "${m.name}" del equipo?`)) { state.team = state.team.filter(x => x.id !== id); state.rigs.forEach(r => { if (r.assigneeId === id) r.assigneeId = ""; }); commitSave(`"${m.name}" eliminado del equipo`); } }
+    function addTeamMember(e) {
+      e.preventDefault();
+      if (!isAdmin()) return;
+      const selectedRoles = Array.from(document.querySelectorAll(".tm-new-alert-role:checked")).map(cb => cb.value);
+      const roleText = (document.getElementById("tm-new-role")?.value || "").trim() || selectedRoles.join(" · ") || "Integrante";
+      state.team.push({
+        id: "tm-" + Date.now(),
+        name: document.getElementById("tm-new-name").value.trim(),
+        email: (document.getElementById("tm-new-email")?.value || "").trim(),
+        area: document.getElementById("tm-new-area")?.value || "",
+        alertRoles: selectedRoles,
+        role: roleText,
+        folderId: document.getElementById("tm-new-folder")?.value || "",
+        capacityDays: Number(document.getElementById("tm-new-cap")?.value) || 20
+      });
+      commitSave("Miembro añadido");
+    }
+    function deleteTeamMember(id) {
+      if (!isAdmin()) return;
+      const m = state.team.find(x => x.id === id);
+      if (m && confirm(`¿Eliminar a "${m.name}" del equipo?`)) {
+        state.team = state.team.filter(x => x.id !== id);
+        state.rigs.forEach(r => {
+          if (r.assigneeId === id) r.assigneeId = "";
+          if (r.approvalAlerts && Array.isArray(r.approvalAlerts.memberIds)) {
+            r.approvalAlerts.memberIds = r.approvalAlerts.memberIds.filter(mid => mid !== id);
+          }
+        });
+        commitSave(`"${m.name}" eliminado del equipo`);
+      }
+    }
 
     function renderReminders(el) {
       const reminders = [...(state.reminders || [])].sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
@@ -5061,9 +5644,9 @@
             </div>
           </div>
           <div style="margin-top:18px;padding-top:16px;border-top:1px solid var(--border);">
-            <div class="panel-title" style="font-size:14px;margin-bottom:6px;">📧 Alertas Automáticas por Gmail al Crear o Asignar Tareas</div>
+            <div class="panel-title" style="font-size:14px;margin-bottom:6px;">📧 Alertas Automáticas por Gmail (Asignación y Aprobación de Rigs)</div>
             <p style="font-size:12px;color:var(--text-muted);margin-bottom:12px;">
-              Conectá tu Google Apps Script Web App para enviar un correo automático cada vez que creás una tarea nueva o cambiás el responsable asignado. Configurá el Gmail de cada integrante en la pestaña <strong>Equipo &amp; Carpetas</strong>.
+              Conectá tu Google Apps Script Web App para enviar correos automáticos al crear/asignar tareas y <strong>cuando un rig pasa a estado Aprobado</strong> (según los roles y personas configurados manualmente dentro de cada rig). Configurá el mail, área y roles de cada integrante en la pestaña <strong>Equipo</strong>.
             </p>
             <div class="form-grid">
               <div class="form-group">
@@ -5189,6 +5772,35 @@
       MailApp.sendEmail(mailOptions);
       return ContentService.createTextOutput(JSON.stringify({ status: "ok" })).setMimeType(ContentService.MimeType.JSON);
     }
+    if (data.action === "sendRigApprovedAlert") {
+      var asuntoApr = "[RIG APROBADO] " + (data.taskName || "Asset") + " — Listo para producción";
+      var htmlBodyApr =
+        "<div style='font-family:Arial,sans-serif;color:#1e293b;max-width:620px;border:1px solid #86efac;border-radius:10px;padding:20px;'>" +
+          "<h2 style='color:#10b981;margin-top:0;'>✅ Rig Aprobado — " + (data.studioName || "Rig Management System") + "</h2>" +
+          "<p>El rig <strong>" + data.taskName + "</strong> ha sido marcado como <strong style='color:#10b981;'>APROBADO</strong> y ya se encuentra disponible.</p>" +
+          "<table style='width:100%;border-collapse:collapse;margin:14px 0;background:#f8fafc;'>" +
+            "<tr><td style='padding:8px;border-bottom:1px solid #e2e8f0;'><strong>Asset / Rig:</strong></td><td style='padding:8px;border-bottom:1px solid #e2e8f0;'>" + data.taskName + "</td></tr>" +
+            "<tr><td style='padding:8px;border-bottom:1px solid #e2e8f0;'><strong>Categoría:</strong></td><td style='padding:8px;border-bottom:1px solid #e2e8f0;'>" + (data.category || "-") + "</td></tr>" +
+            "<tr><td style='padding:8px;border-bottom:1px solid #e2e8f0;'><strong>Complejidad:</strong></td><td style='padding:8px;border-bottom:1px solid #e2e8f0;'>" + (data.complexity || "-") + "</td></tr>" +
+            "<tr><td style='padding:8px;border-bottom:1px solid #e2e8f0;'><strong>Rigger Responsable:</strong></td><td style='padding:8px;border-bottom:1px solid #e2e8f0;'>" + (data.assignee || "Sin asignar") + "</td></tr>" +
+            "<tr><td style='padding:8px;border-bottom:1px solid #e2e8f0;'><strong>Roles Notificados:</strong></td><td style='padding:8px;border-bottom:1px solid #e2e8f0;'>" + (data.rolesNotified || "Destinatarios seleccionados") + "</td></tr>" +
+            (data.customMessage ? "<tr><td style='padding:8px;border-bottom:1px solid #e2e8f0;'><strong>Mensaje:</strong></td><td style='padding:8px;border-bottom:1px solid #e2e8f0;'>" + data.customMessage + "</td></tr>" : "") +
+            "<tr><td style='padding:8px;'><strong>Notas técnicas:</strong></td><td style='padding:8px;'>" + (data.notes || "Sin notas") + "</td></tr>" +
+          "</table>" +
+          "<p style='margin-top:18px;'><a href='" + data.rigUrl + "' style='background:#10b981;color:#ffffff;padding:10px 18px;text-decoration:none;border-radius:6px;font-weight:bold;'>Abrir Ficha del Rig Aprobado</a></p>" +
+        "</div>";
+
+      var mailOptionsApr = {
+        to: data.to || data.email,
+        subject: asuntoApr,
+        htmlBody: htmlBodyApr
+      };
+      if (data.ccEmail) {
+        mailOptionsApr.cc = data.ccEmail;
+      }
+      MailApp.sendEmail(mailOptionsApr);
+      return ContentService.createTextOutput(JSON.stringify({ status: "ok" })).setMimeType(ContentService.MimeType.JSON);
+    }
   } catch (err) {
     return ContentService.createTextOutput(JSON.stringify({ status: "error", message: err.toString() })).setMimeType(ContentService.MimeType.JSON);
   }
@@ -5258,6 +5870,73 @@
       }
     }
 
+    async function sendGmailRigApprovedAlert(rig, isManual = false) {
+      if (!rig) return;
+      const cfg = ensureRigApprovalAlerts(rig);
+      if (!isManual && !cfg.enabled) return;
+      if (!isManual && state.gmailAlertsEnabled === false) return;
+
+      const recipients = getRigApprovalRecipients(rig);
+      if (recipients.length === 0) {
+        if (isManual) {
+          alert("⚠️ No hay destinatarios con mail configurado en las Alertas de Aprobación de este rig. Seleccioná roles o personas (y cargá sus mails en la pestaña Equipo).");
+        } else {
+          showToast(`⚠️ Rig "${rig.name}" aprobado, pero sin destinatarios configurados en Alertas de Aprobación`);
+        }
+        return;
+      }
+
+      const webhookUrl = (state.gmailWebhookUrl || "").trim();
+      if (!webhookUrl) {
+        if (isManual) {
+          alert("⚠️ Primero configurá la URL de Google Apps Script en la pestaña Configuración.");
+        } else {
+          showToast("⚠️ Configurá el webhook de Gmail en Configuración para enviar alertas de aprobación");
+        }
+        return;
+      }
+
+      const member = (state.team || []).find(t => t.id === rig.assigneeId);
+      const baseUrl = SERVER_WEBAPP_URL || window.location.href.split("#")[0].split("?")[0];
+      const rigUrl = `${baseUrl}#/rig/${rig.id}`;
+      const emailsList = recipients.map(r => r.email);
+
+      const payload = {
+        action: "sendRigApprovedAlert",
+        studioName: state.studioName || "Rig Management System",
+        to: emailsList.join(","),
+        email: emailsList[0],
+        ccEmail: (state.gmailCcEmail || "").trim(),
+        assignee: member ? member.name : "Sin asignar",
+        taskName: rig.name || "Sin nombre",
+        category: rig.category || "Personaje",
+        complexity: rig.complexity || "Media",
+        rolesNotified: (cfg.roles || []).join(", ") || "Selección manual",
+        customMessage: cfg.customMessage || "",
+        notes: rig.notes || "",
+        rigUrl
+      };
+
+      try {
+        await fetch(webhookUrl, {
+          method: "POST",
+          mode: "no-cors",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(payload)
+        });
+        cfg.lastSentAt = new Date().toLocaleString();
+        cfg.lastRecipients = emailsList;
+        rig.history.unshift({
+          date: cfg.lastSentAt,
+          action: `📧 Alerta de rig aprobado enviada (${isManual ? "manual" : "automática"}) a ${emailsList.length} destinatario(s): ${emailsList.join(", ")}`
+        });
+        commitSave(`Alerta de aprobación enviada a ${emailsList.length} correo(s)`);
+      } catch (err) {
+        console.error("Error enviando alerta de aprobación:", err);
+        if (isManual) alert("❌ Error al enviar alerta de aprobación: " + (err.message || err));
+      }
+    }
+
     function testGmailAlert() {
       const urlInput = document.getElementById("cfg-gmail-webhook");
       const ccInput = document.getElementById("cfg-gmail-cc");
@@ -5297,6 +5976,15 @@
         customs: [],
         stages: createStages(0, -1),
         layoutReviews: [],
+        approvalAlerts: {
+          enabled: true,
+          roles: [],
+          memberIds: [],
+          extraEmails: "",
+          customMessage: "",
+          lastSentAt: "",
+          lastRecipients: []
+        },
         history: [{ date: new Date().toLocaleString(), action: "Ficha creada" }]
       };
       state.rigs.unshift(newRig);
