@@ -3291,15 +3291,20 @@
       if (!isAdmin()) return;
       const rig = state.rigs.find(r => r.id === rigId);
       if (!rig) return;
+      rig.layoutReviews = asArray(rig.layoutReviews);
+      rig.history = asArray(rig.history);
+
       const newStatus = document.getElementById("ed-status").value;
-      const layoutApproved = (rig.layoutReviews || []).some(lr => lr.status === "aprobado");
-      if (newStatus === "aprobado" && !layoutApproved && (rig.layoutReviews || []).length > 0) {
-        alert("⚠️ Punto de control obligatorio: La revisión con el Director de Layout aún no está aprobada.");
+      const layoutApproved = rig.layoutReviews.some(lr => lr.status === "aprobado");
+      if (newStatus === "aprobado" && !layoutApproved) {
+        alert("⚠️ Punto de control obligatorio: Debe existir al menos una revisión con el Director de Layout en estado APROBADO antes de aprobar el rig.");
         return;
       }
+
       const prevAssigneeId = rig.assigneeId || "";
       const prevStatus = rig.status;
       const nextAssigneeId = document.getElementById("ed-assignee").value;
+
       rig.name = document.getElementById("ed-name").value.trim() || rig.name;
       rig.category = document.getElementById("ed-category").value;
       rig.folderId = document.getElementById("ed-folder").value;
@@ -3310,7 +3315,11 @@
       rig.startDate = document.getElementById("ed-start").value;
       rig.actualDays = Number(document.getElementById("ed-actual").value) || 0;
       rig.notes = document.getElementById("ed-notes").value;
-      rig.history.unshift({ date: new Date().toLocaleString(), action: "Actualizados datos generales de la ficha" });
+      rig.history.unshift({
+        date: new Date().toLocaleString(),
+        action: `Actualizados datos generales de la ficha (Estado: ${newStatus})`
+      });
+
       commitSave(`Datos generales de ${rig.name} guardados`);
       if (nextAssigneeId && nextAssigneeId !== prevAssigneeId) {
         sendGmailAssignmentAlert(rig, "Tarea reasignada");
@@ -3319,7 +3328,6 @@
         sendGmailRigApprovedAlert(rig, false);
       }
     }
-
     // =========================================================================
     // 9B. ARCHIVOS (.MOHO, .AI, .PSD, .PNG, .MP4) + LINKS DE GOOGLE DRIVE
     // =========================================================================
@@ -3524,11 +3532,12 @@
                 .withFailureHandler((err) => reject(err))
                 .uploadRigFileToDrive(rigId, file.name, file.type || "application/octet-stream", base64, SERVER_VIEW_CODE);
             });
-          } else {
-            await ensureStorageSdk();
-            if (fbStorage) {
-              const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-              const storageRef = fbStorage.ref(`rigs/${rigId}/${fileId}_${safeName}`);
+          }
+
+          await ensureStorageSdk();
+          if (fbStorage) {
+            const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+            const storageRef = fbStorage.ref(`rigs/${rigId}/${fileId}_${safeName}`);
             const metadata = {
               contentType: file.type || "application/octet-stream"
             };
@@ -3557,30 +3566,18 @@
               storagePath: snapshot.ref.fullPath,
               allowReaderDownload: false
             };
-            } else {
-              const { dataUrl } = await fileToBase64(file);
-              return {
-                id: fileId,
-                name: file.name,
-                ext,
-                size: file.size,
-                uploadedAt: new Date().toLocaleString(),
-                dataUrl: file.size <= 250 * 1024 ? dataUrl : "#",
-                allowReaderDownload: false
-              };
-            }
-          } else {
-            const { dataUrl } = await fileToBase64(file);
-            return {
-              id: fileId,
-              name: file.name,
-              ext,
-              size: file.size,
-              uploadedAt: new Date().toLocaleString(),
-              dataUrl: file.size <= 4 * 1024 * 1024 ? dataUrl : "#",
-              allowReaderDownload: false
-            };
           }
+
+          const { dataUrl } = await fileToBase64(file);
+          return {
+            id: fileId,
+            name: file.name,
+            ext,
+            size: file.size,
+            uploadedAt: new Date().toLocaleString(),
+            dataUrl: file.size <= 4 * 1024 * 1024 ? dataUrl : "#",
+            allowReaderDownload: false
+          };
         });
 
         const uploadedRecords = (await Promise.all(uploadTasks)).filter(Boolean);
@@ -3618,7 +3615,6 @@
         renderCurrentRoute();
       }
     }
-
     function toggleFileReaderDownload(rigId, fileId, allowed) {
       if (!isAdmin()) return;
       const rig = state.rigs.find(r => r.id === rigId);
@@ -4175,25 +4171,51 @@
       if (!isAdmin() && !canCommentObservations() && !canUploadContent()) return;
       const rig = state.rigs.find(r => r.id === rigId);
       if (!rig) return;
+      rig.layoutReviews = asArray(rig.layoutReviews);
+      rig.history = asArray(rig.history);
+      rig.stages = asArray(rig.stages);
+
       const major = document.getElementById("lr-major").checked;
       const status = document.getElementById("lr-status").value;
+      const reviewer = (document.getElementById("lr-reviewer").value || "").trim() || "Director de Layout";
+      const roundNum = rig.layoutReviews.length + 1;
+
       rig.layoutReviews.push({
-        id: "lr-" + Date.now(), round: rig.layoutReviews.length + 1,
-        date: document.getElementById("lr-date").value, reviewer: document.getElementById("lr-reviewer").value,
+        id: "lr-" + Date.now(),
+        round: roundNum,
+        date: document.getElementById("lr-date").value,
+        reviewer,
         estDays: Number(document.getElementById("lr-est").value) || 1,
-        majorDesignChange: major, extraDays: major ? (Number(document.getElementById("lr-extra").value) || 0) : 0,
-        observations: document.getElementById("lr-obs").value, corrections: document.getElementById("lr-corr").value, status
+        majorDesignChange: major,
+        extraDays: major ? (Number(document.getElementById("lr-extra").value) || 0) : 0,
+        observations: document.getElementById("lr-obs").value,
+        corrections: document.getElementById("lr-corr").value,
+        status
       });
       if (status === "aprobado" && rig.stages[10]) rig.stages[10].status = "aprobada";
+      rig.history.unshift({
+        date: new Date().toLocaleString(),
+        action: `Revisión Layout Ronda #${roundNum} registrada (${status}) por ${reviewer}`
+      });
       commitSave("Ronda de Revisión Layout guardada");
     }
 
     function updateLayoutStatus(rigId, idx, newSt) {
       if (!isAdmin()) return;
       const rig = state.rigs.find(r => r.id === rigId);
-      if (rig) { rig.layoutReviews[idx].status = newSt; commitSave("Estado actualizado"); }
-    }
+      if (!rig || !Array.isArray(rig.layoutReviews) || !rig.layoutReviews[idx]) return;
+      rig.history = asArray(rig.history);
+      rig.stages = asArray(rig.stages);
 
+      const roundLabel = rig.layoutReviews[idx].round || (idx + 1);
+      rig.layoutReviews[idx].status = newSt;
+      if (newSt === "aprobado" && rig.stages[10]) rig.stages[10].status = "aprobada";
+      rig.history.unshift({
+        date: new Date().toLocaleString(),
+        action: `Estado de Revisión Layout Ronda #${roundLabel} actualizado a "${newSt}"`
+      });
+      commitSave("Estado actualizado");
+    }
     function renderRigHistoryTab(el, rig) {
       el.innerHTML = `
         <div class="panel">
@@ -5990,17 +6012,31 @@
     }
 
     function exportCSV() {
+      const escCsv = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
       const headers = ["ID", "Nombre", "Categoria", "Carpeta", "Complejidad", "Responsable", "Inicio", "Entrega_Est", "Dias_Totales", "Avance_%", "Estado"];
       const rows = state.rigs.map(r => {
         const m = calcRigMetrics(r);
-        return [r.id, `"${r.name}"`, `"${r.category}"`, `"${getRigFolderName(r.folderId)}"`, r.complexity, `"${getAssigneeName(r.assigneeId)}"`, r.startDate, m.endDate, m.totalEstDays, m.progress, r.status].join(",");
+        return [
+          escCsv(r.id),
+          escCsv(r.name),
+          escCsv(r.category),
+          escCsv(getRigFolderName(r.folderId)),
+          escCsv(r.complexity),
+          escCsv(getAssigneeName(r.assigneeId)),
+          escCsv(r.startDate),
+          escCsv(m.endDate),
+          escCsv(m.totalEstDays),
+          escCsv(m.progress),
+          escCsv(r.status)
+        ].join(",");
       });
-      const blob = new Blob(["﻿" + [headers.join(","), ...rows].join("
-")], { type: "text/csv;charset=utf-8;" });
+      const blob = new Blob(["\uFEFF" + [headers.join(","), ...rows].join("\n")], { type: "text/csv;charset=utf-8;" });
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(blob);
+      a.href = url;
       a.download = `rigs-produccion-${todayISO(0)}.csv`;
       a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
     }
 
     function renderSettings(el) {
