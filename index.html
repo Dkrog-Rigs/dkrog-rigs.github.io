@@ -6,6 +6,7 @@
   <title>RIG MANAGEMENT SYSTEM — Web App (ClickUp Style)</title>
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin />
   <link rel="preconnect" href="https://rig-management-estudio-default-rtdb.firebaseio.com" crossorigin />
+  <link rel="preconnect" href="https://rig-management-estudio.firebaseapp.com" crossorigin />
   <style>
     :root {
       --bg-app: #090e1a;
@@ -593,7 +594,7 @@
     }
     .gantt-task-pin {
       position: absolute;
-      bottom: 36px; /* Justo encima de la barra (8px bottom + 28px height) */
+      bottom: 36px;
       transform: translateX(-50%);
       display: inline-flex;
       align-items: center;
@@ -791,7 +792,6 @@
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-storage-compat.js"></script>
 
   <!-- PANTALLA DE LOGIN PRIVADO -->
   <div class="cloud-loader" id="auth-gate" style="display:none;background:radial-gradient(circle at top, #131f3a 0%, #070b14 100%);padding:20px;">
@@ -1102,14 +1102,47 @@
     let fbStorage = null;
     let currentAuthUser = null;
 
+    let storageSdkPromise = null;
+
+    function ensureStorageSdk() {
+      if (fbStorage) return Promise.resolve(fbStorage);
+      if (typeof firebase !== "undefined" && typeof firebase.storage === "function") {
+        try {
+          fbStorage = firebase.storage();
+          return Promise.resolve(fbStorage);
+        } catch (e) {
+          return Promise.resolve(null);
+        }
+      }
+      if (!storageSdkPromise) {
+        storageSdkPromise = new Promise((resolve) => {
+          const script = document.createElement("script");
+          script.src = "https://www.gstatic.com/firebasejs/10.14.1/firebase-storage-compat.js";
+          script.async = true;
+          script.onload = () => {
+            try {
+              fbStorage = firebase.storage();
+            } catch (e) {
+              console.warn("Storage no disponible:", e);
+              fbStorage = null;
+            }
+            resolve(fbStorage);
+          };
+          script.onerror = () => {
+            console.warn("No se pudo descargar firebase-storage-compat.js");
+            resolve(null);
+          };
+          document.head.appendChild(script);
+        });
+      }
+      return storageSdkPromise;
+    }
+
     if (typeof firebase !== "undefined") {
       fbApp = firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG);
       fbAuth = firebase.auth();
       fbAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(() => {});
       fbDb = firebase.database();
-      if (typeof firebase.storage === "function") {
-        fbStorage = firebase.storage();
-      }
     }
 
     async function handleFirebaseLogin(e) {
@@ -1206,6 +1239,14 @@
       "Accesorios",
       "Cambios de vestuario",
       "Controles personalizados adicionales"
+    ];
+
+    const DEFAULT_RIG_CATEGORIES = [
+      "Personaje Principal",
+      "Personaje Secundario",
+      "Episódico",
+      "Vehículo",
+      "Custom"
     ];
 
     const TIMELINE_CATEGORIES = [
@@ -1584,13 +1625,22 @@
     let isDirty = false;
     let isSavingCloud = false;
     let undoStack = [];
-    const MAX_UNDO_STEPS = 40;
+    const MAX_UNDO_STEPS = 25;
     let collapsedMasterIds = new Set();
+
+    function buildLightweightSnapshot() {
+      return JSON.stringify(state, (key, value) => {
+        if (key === "dataUrl" && typeof value === "string" && value.length > 256) {
+          return "#";
+        }
+        return value;
+      });
+    }
 
     function pushUndoSnapshot(label = "Acción") {
       if (!isAdmin() && !canCommentObservations() && !canUploadContent()) return;
       try {
-        const snap = JSON.stringify(state);
+        const snap = buildLightweightSnapshot();
         if (undoStack.length > 0 && undoStack[undoStack.length - 1].snap === snap) return;
         undoStack.push({ snap, label, time: new Date().toLocaleTimeString() });
         if (undoStack.length > MAX_UNDO_STEPS) undoStack.shift();
@@ -1640,7 +1690,7 @@
     let filterStatus = "ALL";
     let filterAssignee = "ALL";
     let filterFolder = "ALL";
-    let assetViewMode = "kanban"; // Vista tablero estilo ClickUp por defecto!
+    let assetViewMode = "kanban";
 
     function extractViewCodeFromLocation(locObj) {
       if (locObj && locObj.parameter && locObj.parameter.v) {
@@ -1728,7 +1778,6 @@
       document.getElementById("auth-gate").style.display = "none";
       SERVER_VIEW_CODE = extractViewCodeFromLocation(null);
 
-      // Pintado instantáneo con caché local mientras sincroniza Firebase en segundo plano
       const hasCache = !!localStorage.getItem(LOCAL_DB_KEY);
       if (hasCache) {
         loadLocalFallback();
@@ -1749,7 +1798,7 @@
               state.adminEmails = [currentAuthUser.email.toLowerCase().trim()];
               fbDb.ref("rig_management_state/adminEmails").set(state.adminEmails).catch(() => {});
             }
-            try { localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(state)); } catch (_) {}
+            try { localStorage.setItem(LOCAL_DB_KEY, buildLightweightSnapshot()); } catch (_) {}
           } else {
             if (!hasCache) loadLocalFallback();
             if ((!state.adminEmails || state.adminEmails.length === 0) && currentAuthUser && currentAuthUser.email) {
@@ -1773,11 +1822,43 @@
       renderCurrentRoute();
     }
 
+    function hasLocalFirebaseSession() {
+      try {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith("firebase:authUser:")) return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+
     function bootstrapApp() {
+      const hasSession = hasLocalFirebaseSession();
+      const cached = localStorage.getItem(LOCAL_DB_KEY);
+      let renderedFromCache = false;
+
+      if (!hasSession) {
+        document.getElementById("cloud-loader").style.display = "none";
+        document.getElementById("auth-gate").style.display = "flex";
+      } else if (cached) {
+        try {
+          loadLocalFallback();
+          document.getElementById("cloud-loader").style.display = "none";
+          document.getElementById("auth-gate").style.display = "none";
+          renderCurrentRoute();
+          renderedFromCache = true;
+        } catch (e) {
+          console.warn("Caché local inválida, esperando Firebase:", e);
+        }
+      }
+
       if (fbAuth) {
         fbAuth.onAuthStateChanged((user) => {
           currentAuthUser = user;
           if (user) {
+            if (!renderedFromCache) {
+              document.getElementById("cloud-loader").style.display = "flex";
+            }
             loadProtectedFirebaseData();
           } else {
             document.getElementById("cloud-loader").style.display = "none";
@@ -1867,6 +1948,42 @@
       resolveSharedSession();
     }
 
+    async function commitRigPatchSave(rigId, toastMsg = "Archivo guardado") {
+      if (!isAdmin() && !canCommentObservations() && !canUploadContent()) return;
+      normalizeStateArrays();
+      const rigIndex = state.rigs.findIndex(r => r.id === rigId);
+      if (rigIndex === -1) {
+        return commitSave(toastMsg);
+      }
+
+      const rigObj = state.rigs[rigIndex];
+      state.lastSavedAt = new Date().toLocaleTimeString();
+
+      if (fbDb && !HAS_GAS_API) {
+        isSavingCloud = true;
+        updateTopbarUI();
+        try {
+          await Promise.all([
+            fbDb.ref(`rig_management_state/rigs/${rigIndex}`).set(rigObj),
+            fbDb.ref("rig_management_state/lastSavedAt").set(state.lastSavedAt)
+          ]);
+          try {
+            localStorage.setItem(LOCAL_DB_KEY, buildLightweightSnapshot());
+          } catch (_) {}
+          isSavingCloud = false;
+          isDirty = false;
+          updateTopbarUI();
+          renderCurrentRoute();
+          showToast("☁️ " + toastMsg);
+          return;
+        } catch (err) {
+          console.warn("Fallback a commitSave completo:", err);
+          isSavingCloud = false;
+        }
+      }
+      return commitSave(toastMsg);
+    }
+
     async function commitSave(toastMsg = "Guardado correctamente") {
       if (!isAdmin() && !canCommentObservations() && !canUploadContent()) {
         alert("🔒 Modo Lector activo: No tenés permisos para modificar ni guardar cambios.");
@@ -1909,7 +2026,7 @@
           try {
             await fbDb.ref("rig_management_state").set(state);
             try {
-              localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(state));
+              localStorage.setItem(LOCAL_DB_KEY, buildLightweightSnapshot());
             } catch (quotaErr) {
               console.warn("localStorage lleno (no afecta a Firebase):", quotaErr);
             }
@@ -1929,7 +2046,7 @@
             return;
           }
         } else {
-          localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(state));
+          try { localStorage.setItem(LOCAL_DB_KEY, buildLightweightSnapshot()); } catch (_) {}
           isDirty = false;
           updateTopbarUI();
           renderCurrentRoute();
@@ -3207,6 +3324,7 @@
     // 9B. ARCHIVOS (.MOHO, .AI, .PSD, .PNG, .MP4) + LINKS DE GOOGLE DRIVE
     // =========================================================================
     let isUploadingFile = false;
+    let uploadStatusText = "";
 
     function renderRigFilesTab(el, rig) {
       const files = rig.files || [];
@@ -3236,11 +3354,11 @@
                    ondragleave="this.classList.remove('dragover')"
                    ondrop="handleRigFileDrop(event, '${rig.id}')">
                 <div style="font-size:24px;margin-bottom:5px;">${isUploadingFile ? "⏳" : "🎬📤"}</div>
-                <div style="font-weight:700;font-size:13.5px;">
-                  ${isUploadingFile ? "Subiendo archivo..." : "Subir archivo o video (.moho, .ai, .psd, .png, .mp4)"}
+                <div id="rig-upload-status-text" style="font-weight:700;font-size:13.5px;">
+                  ${isUploadingFile ? (uploadStatusText || "Subiendo archivo...") : "Subir archivo o video (.moho, .ai, .psd, .png, .mp4)"}
                 </div>
                 <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px;">
-                  Hacé clic o arrastrá archivos o videos MP4 aquí (se suben directo a Firebase Storage)
+                  Hacé clic o arrastrá archivos o videos MP4 aquí (subida paralela directa a Firebase Storage)
                 </div>
                 <input type="file" id="rig-file-input" multiple style="display:none;"
                        accept=".moho,.ai,.psd,.png,.jpg,.jpeg,.svg,.pdf,.zip,.rar,.mp4,video/mp4,*/*"
@@ -3333,7 +3451,7 @@
         allowReaderDownload: false
       });
       rig.history.unshift({ date: new Date().toLocaleString(), action: `Enlace Drive vinculado: ${name}` });
-      commitSave(`Archivo "${name}" vinculado`);
+      commitRigPatchSave(rigId, `Archivo "${name}" vinculado`);
     }
 
     function handleRigFileDrop(e, rigId) {
@@ -3366,6 +3484,12 @@
       });
     }
 
+    function updateLiveUploadProgress(text) {
+      uploadStatusText = text;
+      const el = document.getElementById("rig-upload-status-text");
+      if (el) el.textContent = text;
+    }
+
     async function processUploadedFiles(rigId, fileList) {
       const files = Array.from(fileList || []);
       if (!files.length) return;
@@ -3380,41 +3504,50 @@
       rig.history = asArray(rig.history);
 
       isUploadingFile = true;
+      uploadStatusText = `Subiendo ${files.length} archivo(s)... 0%`;
       renderCurrentRoute();
 
-      let uploadedCount = 0;
+      const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0) || 1;
+      const perFileBytes = new Array(files.length).fill(0);
 
       try {
-        for (let i = 0; i < files.length; i++) {
-          const file = files[i];
+        const uploadTasks = files.map(async (file, i) => {
           const parts = file.name.split(".");
           const ext = parts.length > 1 ? parts.pop() : "file";
           const fileId = "file-" + Date.now() + "-" + i;
 
           if (HAS_GAS_API) {
             const { base64 } = await fileToBase64(file);
-            await new Promise((resolve, reject) => {
+            return await new Promise((resolve, reject) => {
               google.script.run
-                .withSuccessHandler((res) => {
-                  if (res && res.fileRecord) {
-                    rig.files.push(res.fileRecord);
-                    uploadedCount++;
-                  }
-                  resolve(res);
-                })
+                .withSuccessHandler((res) => resolve(res && res.fileRecord ? res.fileRecord : null))
                 .withFailureHandler((err) => reject(err))
                 .uploadRigFileToDrive(rigId, file.name, file.type || "application/octet-stream", base64, SERVER_VIEW_CODE);
             });
-          } else if (fbStorage) {
-            showToast(`⏳ Subiendo ${file.name} (${i + 1}/${files.length})...`);
-            const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-            const storageRef = fbStorage.ref(`rigs/${rigId}/${fileId}_${safeName}`);
+          } else {
+            await ensureStorageSdk();
+            if (fbStorage) {
+              const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+              const storageRef = fbStorage.ref(`rigs/${rigId}/${fileId}_${safeName}`);
             const metadata = {
               contentType: file.type || "application/octet-stream"
             };
-            const snapshot = await storageRef.put(file, metadata);
+            const uploadTask = storageRef.put(file, metadata);
+            const snapshot = await new Promise((resolve, reject) => {
+              uploadTask.on(
+                "state_changed",
+                (snap) => {
+                  perFileBytes[i] = snap.bytesTransferred || 0;
+                  const sumTransferred = perFileBytes.reduce((a, b) => a + b, 0);
+                  const pct = Math.min(99, Math.round((sumTransferred / totalBytes) * 100));
+                  updateLiveUploadProgress(`Subiendo ${files.length} archivo(s)... ${pct}%`);
+                },
+                (err) => reject(err),
+                () => resolve(uploadTask.snapshot)
+              );
+            });
             const downloadUrl = await snapshot.ref.getDownloadURL();
-            rig.files.push({
+            return {
               id: fileId,
               name: file.name,
               ext,
@@ -3423,11 +3556,22 @@
               downloadUrl: downloadUrl,
               storagePath: snapshot.ref.fullPath,
               allowReaderDownload: false
-            });
-            uploadedCount++;
+            };
+            } else {
+              const { dataUrl } = await fileToBase64(file);
+              return {
+                id: fileId,
+                name: file.name,
+                ext,
+                size: file.size,
+                uploadedAt: new Date().toLocaleString(),
+                dataUrl: file.size <= 250 * 1024 ? dataUrl : "#",
+                allowReaderDownload: false
+              };
+            }
           } else {
             const { dataUrl } = await fileToBase64(file);
-            rig.files.push({
+            return {
               id: fileId,
               name: file.name,
               ext,
@@ -3435,19 +3579,28 @@
               uploadedAt: new Date().toLocaleString(),
               dataUrl: file.size <= 4 * 1024 * 1024 ? dataUrl : "#",
               allowReaderDownload: false
-            });
-            uploadedCount++;
+            };
           }
-        }
+        });
+
+        const uploadedRecords = (await Promise.all(uploadTasks)).filter(Boolean);
+        const uploadedCount = uploadedRecords.length;
+
         if (uploadedCount > 0) {
+          rig.files.push(...uploadedRecords);
           rig.history.unshift({
             date: new Date().toLocaleString(),
             action: `Archivo(s) subido(s) (${uploadedCount}) a ${rig.name}`
           });
         }
+
+        isUploadingFile = false;
+        uploadStatusText = "";
+
         if (!HAS_GAS_API) {
-          await commitSave(`Archivo(s) (${uploadedCount}) subido(s) y guardado(s) en Firebase`);
+          await commitRigPatchSave(rigId, `Archivo(s) (${uploadedCount}) subido(s) y guardado(s)`);
         } else {
+          renderCurrentRoute();
           showToast("☁️ Archivo(s) subido(s) a Google Drive");
         }
       } catch (err) {
@@ -3461,6 +3614,7 @@
         alert("❌ Error al subir archivo a Firebase Storage:\n" + detail);
       } finally {
         isUploadingFile = false;
+        uploadStatusText = "";
         renderCurrentRoute();
       }
     }
@@ -3471,11 +3625,11 @@
       const f = (rig?.files || []).find(x => x.id === fileId);
       if (f) {
         f.allowReaderDownload = allowed;
-        commitSave(allowed ? `Descarga habilitada para "${f.name}"` : `Descarga deshabilitada para "${f.name}"`);
+        commitRigPatchSave(rigId, allowed ? `Descarga habilitada para "${f.name}"` : `Descarga deshabilitada para "${f.name}"`);
       }
     }
 
-    function deleteRigFile(rigId, fileId) {
+    async function deleteRigFile(rigId, fileId) {
       if (!isAdmin()) return;
       const rig = state.rigs.find(r => r.id === rigId);
       const f = (rig?.files || []).find(x => x.id === fileId);
@@ -3483,10 +3637,17 @@
         rig.files = rig.files.filter(x => x.id !== fileId);
         if (HAS_GAS_API) {
           google.script.run.deleteRigFileFromDrive(rigId, fileId, SERVER_VIEW_CODE);
-        } else if (fbStorage && f.storagePath) {
-          fbStorage.ref(f.storagePath).delete().catch(err => console.warn("No se pudo borrar del bucket:", err));
+        } else if (f.storagePath) {
+          await ensureStorageSdk();
+          if (fbStorage) {
+            try {
+              await fbStorage.ref(f.storagePath).delete();
+            } catch (err) {
+              console.warn("No se pudo borrar del bucket:", err);
+            }
+          }
         }
-        commitSave(`Archivo "${f.name}" eliminado`);
+        commitRigPatchSave(rigId, `Archivo "${f.name}" eliminado`);
       }
     }
 
@@ -4418,426 +4579,513 @@
       openMarkerModal("", clickedISO, rigId);
     }
 
-    function startGanttBarResize(e, rigId, edge, totalCols) {
+    let resizeState = null;
+
+    function startBarResize(e, rigId, side, originISO, totalCols) {
       if (!isAdmin()) return;
       e.preventDefault();
       e.stopPropagation();
+
       const rig = state.rigs.find(r => r.id === rigId);
       if (!rig) return;
+      const m = calcRigMetrics(rig);
+      const barEl = e.currentTarget.closest(".gantt-bar");
+      const cellEl = barEl.closest(".gantt-timeline-cell");
+      const cellWidth = cellEl.getBoundingClientRect().width || 800;
 
-      const bar = e.currentTarget.closest(".gantt-bar");
-      const cell = bar.closest(".gantt-timeline-cell");
-      const cellRect = cell.getBoundingClientRect();
-      const colPx = cellRect.width / totalCols;
+      resizeState = {
+        rigId,
+        side,
+        startX: e.clientX,
+        cellWidth,
+        totalCols,
+        origStartDate: rig.startDate,
+        origEndDate: m.endDate,
+        origBaseEstDays: Number(rig.baseEstDays || 1),
+        origLeftPct: parseFloat(barEl.style.left) || 0,
+        origWidthPct: parseFloat(barEl.style.width) || 2,
+        barEl
+      };
 
-      const origLeftPct = parseFloat(bar.style.left) || 0;
-      const origWidthPct = parseFloat(bar.style.width) || (100 / totalCols);
-      const origStartCol = Math.round((origLeftPct / 100) * totalCols);
-      const origSpanCols = Math.max(1, Math.round((origWidthPct / 100) * totalCols));
-      const origEndCol = origStartCol + origSpanCols - 1;
-
-      const origStartDate = rig.startDate;
-      const origEndDate = calcRigMetrics(rig).endDate;
-
-      bar.classList.add("resizing");
-      bar.setAttribute("draggable", "false");
-
-      let targetCol = edge === "right" ? origEndCol : origStartCol;
-
-      function getColFromMouseX(clientX) {
-        const relX = Math.max(0, Math.min(cellRect.width - 1, clientX - cellRect.left));
-        return Math.floor(relX / colPx);
-      }
-
-      function onMouseMove(ev) {
-        const hoveredCol = getColFromMouseX(ev.clientX);
-        if (edge === "right") {
-          targetCol = Math.max(origStartCol, Math.min(totalCols - 1, hoveredCol));
-          const newSpan = targetCol - origStartCol + 1;
-          bar.style.width = ((newSpan / totalCols) * 100) + "%";
-        } else {
-          targetCol = Math.max(0, Math.min(origEndCol, hoveredCol));
-          const newSpan = origEndCol - targetCol + 1;
-          bar.style.left = ((targetCol / totalCols) * 100) + "%";
-          bar.style.width = ((newSpan / totalCols) * 100) + "%";
-        }
-      }
-
-      function onMouseUp() {
-        window.removeEventListener("mousemove", onMouseMove);
-        window.removeEventListener("mouseup", onMouseUp);
-        bar.classList.remove("resizing");
-        justResizedBar = true;
-        setTimeout(() => { justResizedBar = false; }, 150);
-
-        if (edge === "right" && targetCol !== origEndCol) {
-          const deltaCalendarDays = targetCol - origEndCol;
-          const ep = origEndDate.split("-").map(Number);
-          const newEnd = new Date(ep[0], ep[1] - 1, ep[2]);
-          newEnd.setDate(newEnd.getDate() + deltaCalendarDays);
-          if (newEnd.getDay() === 6) newEnd.setDate(newEnd.getDate() + (deltaCalendarDays > 0 ? 2 : -1));
-          else if (newEnd.getDay() === 0) newEnd.setDate(newEnd.getDate() + (deltaCalendarDays > 0 ? 1 : -2));
-
-          const newEndISO = `${newEnd.getFullYear()}-${String(newEnd.getMonth() + 1).padStart(2, "0")}-${String(newEnd.getDate()).padStart(2, "0")}`;
-          const safeEndISO = newEndISO < origStartDate ? origStartDate : newEndISO;
-          const exactWorkdays = countWorkdaysInclusive(origStartDate, safeEndISO);
-
-          const curM = calcRigMetrics(rig);
-          const curExtra = Number((curM.customsDays + curM.layoutDays).toFixed(1));
-          if (exactWorkdays <= curExtra) {
-            const minBase = 0.5;
-            const availableExtra = Math.max(0, exactWorkdays - minBase);
-            const scale = curExtra > 0 ? (availableExtra / curExtra) : 0;
-            (rig.customs || []).forEach(c => { c.estDays = Math.max(0, Number(((Number(c.estDays) || 0) * scale).toFixed(2))); });
-            (rig.layoutReviews || []).forEach(lr => {
-              lr.estDays = Math.max(0, Number(((Number(lr.estDays) || 0) * scale).toFixed(2)));
-              if (lr.majorDesignChange) lr.extraDays = Math.max(0, Number(((Number(lr.extraDays) || 0) * scale).toFixed(2)));
-            });
-            rig.baseEstDays = minBase;
-          } else {
-            rig.baseEstDays = Math.max(0.5, Number((exactWorkdays - curExtra).toFixed(1)));
-          }
-
-          if (!rig.history) rig.history = [];
-          rig.history.unshift({
-            date: new Date().toLocaleString(),
-            action: `Fin ajustado en Timeline hasta ${calcRigMetrics(rig).endDate} (${calcRigMetrics(rig).totalEstDays}d hábiles)`
-          });
-          markDirty();
-          showToast(`⏱️ ${rig.name}: termina el ${calcRigMetrics(rig).endDate} (${calcRigMetrics(rig).totalEstDays}d hábiles)`);
-        } else if (edge === "left" && targetCol !== origStartCol) {
-          const deltaCalendarDays = targetCol - origStartCol;
-          const sp = origStartDate.split("-").map(Number);
-          const newStart = new Date(sp[0], sp[1] - 1, sp[2]);
-          newStart.setDate(newStart.getDate() + deltaCalendarDays);
-          if (newStart.getDay() === 6) newStart.setDate(newStart.getDate() + (deltaCalendarDays > 0 ? 2 : -1));
-          else if (newStart.getDay() === 0) newStart.setDate(newStart.getDate() + (deltaCalendarDays > 0 ? 1 : -2));
-
-          const newStartISO = `${newStart.getFullYear()}-${String(newStart.getMonth() + 1).padStart(2, "0")}-${String(newStart.getDate()).padStart(2, "0")}`;
-          const fixedEndDate = origEndDate >= newStartISO ? origEndDate : newStartISO;
-          const exactWorkdays = countWorkdaysInclusive(newStartISO, fixedEndDate);
-
-          const curM = calcRigMetrics(rig);
-          const curExtra = Number((curM.customsDays + curM.layoutDays).toFixed(1));
-          if (exactWorkdays <= curExtra) {
-            const minBase = 0.5;
-            const availableExtra = Math.max(0, exactWorkdays - minBase);
-            const scale = curExtra > 0 ? (availableExtra / curExtra) : 0;
-            (rig.customs || []).forEach(c => { c.estDays = Math.max(0, Number(((Number(c.estDays) || 0) * scale).toFixed(2))); });
-            (rig.layoutReviews || []).forEach(lr => {
-              lr.estDays = Math.max(0, Number(((Number(lr.estDays) || 0) * scale).toFixed(2)));
-              if (lr.majorDesignChange) lr.extraDays = Math.max(0, Number(((Number(lr.extraDays) || 0) * scale).toFixed(2)));
-            });
-            rig.baseEstDays = minBase;
-          } else {
-            rig.baseEstDays = Math.max(0.5, Number((exactWorkdays - curExtra).toFixed(1)));
-          }
-          rig.startDate = newStartISO;
-
-          if (!rig.history) rig.history = [];
-          rig.history.unshift({
-            date: new Date().toLocaleString(),
-            action: `Inicio ajustado al ${rig.startDate} (fin fijo ${calcRigMetrics(rig).endDate}, ${calcRigMetrics(rig).totalEstDays}d hábiles)`
-          });
-          markDirty();
-          showToast(`📅 ${rig.name}: inicia el ${rig.startDate}, termina ${calcRigMetrics(rig).endDate}`);
-        }
-        preserveGanttScrollAndRender();
-      }
-
-      window.addEventListener("mousemove", onMouseMove);
-      window.addEventListener("mouseup", onMouseUp);
+      barEl.classList.add("resizing");
+      document.body.style.cursor = "ew-resize";
     }
 
-    function renderTimeline(el) {
-      const list = state.rigs.filter(r => {
-        const mCat = ganttCatFilter === "ALL" || r.category === ganttCatFilter;
-        const mAss = ganttAssigneeFilter === "ALL" || r.assigneeId === ganttAssigneeFilter;
-        return mCat && mAss;
-      });
+    window.addEventListener("mousemove", (e) => {
+      if (!resizeState) return;
+      const dxPx = e.clientX - resizeState.startX;
+      const dxPct = (dxPx / resizeState.cellWidth) * 100;
+      const colPct = 100 / resizeState.totalCols;
 
-      const now = new Date();
-      const originDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 10);
-      const originISO = `${originDate.getFullYear()}-${String(originDate.getMonth() + 1).padStart(2, "0")}-${String(originDate.getDate()).padStart(2, "0")}`;
+      if (resizeState.side === "right") {
+        const nextW = Math.max(colPct, resizeState.origWidthPct + dxPct);
+        resizeState.barEl.style.width = `${nextW}%`;
+      } else {
+        const maxLeft = resizeState.origLeftPct + resizeState.origWidthPct - colPct;
+        const nextL = Math.max(0, Math.min(maxLeft, resizeState.origLeftPct + dxPct));
+        const nextW = resizeState.origWidthPct - (nextL - resizeState.origLeftPct);
+        resizeState.barEl.style.left = `${nextL}%`;
+        resizeState.barEl.style.width = `${Math.max(colPct, nextW)}%`;
+      }
+    });
 
-      const endYearTarget = Math.max(now.getFullYear() + 1, Number(ganttEndYear) || 2040);
-      const endHorizonDate = new Date(endYearTarget, 11, 31);
-      const msPerDay = 86400000;
-      const totalDaysToEndYear = Math.max(60, Math.round((endHorizonDate - originDate) / msPerDay) + 1);
+    window.addEventListener("mouseup", (e) => {
+      if (!resizeState) return;
+      const rs = resizeState;
+      resizeState = null;
+      document.body.style.cursor = "";
+      if (rs.barEl) rs.barEl.classList.remove("resizing");
 
-      const days = [];
-      for (let i = 0; i < totalDaysToEndYear; i++) {
-        const d = new Date(originDate.getFullYear(), originDate.getMonth(), originDate.getDate() + i);
-        const yyyy = d.getFullYear();
-        const mm = String(d.getMonth() + 1).padStart(2, "0");
-        const dd = String(d.getDate()).padStart(2, "0");
-        const iso = `${yyyy}-${mm}-${dd}`;
-        const dow = d.getDay();
-        days.push({
-          iso,
-          dayNum: d.getDate(),
-          monthIndex: d.getMonth(),
-          year: yyyy,
-          isWeekend: dow === 0 || dow === 6,
-          isToday: iso === todayISO(0)
-        });
+      const dxPx = e.clientX - rs.startX;
+      const deltaDays = Math.round(dxPx / (rs.cellWidth / rs.totalCols));
+      if (deltaDays === 0) return;
+
+      justResizedBar = true;
+      setTimeout(() => { justResizedBar = false; }, 120);
+
+      const rig = state.rigs.find(r => r.id === rs.rigId);
+      if (!rig) return;
+      const m = calcRigMetrics(rig);
+      const extraNonBaseDays = Number((m.customsDays + m.layoutDays).toFixed(1));
+
+      if (rs.side === "right") {
+        const ep = rs.origEndDate.split("-").map(Number);
+        const newEndObj = new Date(ep[0], ep[1] - 1, ep[2]);
+        newEndObj.setDate(newEndObj.getDate() + deltaDays);
+        const newEndISO = `${newEndObj.getFullYear()}-${String(newEndObj.getMonth() + 1).padStart(2, "0")}-${String(newEndObj.getDate()).padStart(2, "0")}`;
+        const newTotalWorkdays = countWorkdaysInclusive(rig.startDate, newEndISO);
+        rig.baseEstDays = Math.max(0.5, Number((newTotalWorkdays - extraNonBaseDays).toFixed(1)));
+      } else {
+        const sp = rs.origStartDate.split("-").map(Number);
+        const newStartObj = new Date(sp[0], sp[1] - 1, sp[2]);
+        newStartObj.setDate(newStartObj.getDate() + deltaDays);
+        const newStartISO = `${newStartObj.getFullYear()}-${String(newStartObj.getMonth() + 1).padStart(2, "0")}-${String(newStartObj.getDate()).padStart(2, "0")}`;
+        if (newStartISO <= rs.origEndDate) {
+          rig.startDate = newStartISO;
+          const newTotalWorkdays = countWorkdaysInclusive(newStartISO, rs.origEndDate);
+          rig.baseEstDays = Math.max(0.5, Number((newTotalWorkdays - extraNonBaseDays).toFixed(1)));
+        }
       }
 
-      const monthBlocks = [];
-      days.forEach((d, idx) => {
-        const last = monthBlocks[monthBlocks.length - 1];
-        const key = `${d.year}-${d.monthIndex}`;
-        if (!last || last.key !== key) {
-          monthBlocks.push({
-            key,
-            year: d.year,
-            monthIndex: d.monthIndex,
-            label: `${MONTH_SHORT_ES[d.monthIndex]} ${d.year}`,
-            startIdx: idx,
-            count: 1
+      const updatedM = calcRigMetrics(rig);
+      markDirty();
+      preserveGanttScrollAndRender();
+      showToast(`↔️ ${rig.name}: ${rig.startDate} → ${updatedM.endDate} (${updatedM.totalEstDays}d)`);
+    });
+
+    function renderTimeline(el) {
+      let filtered = state.rigs.filter(r => {
+        const matchCat = ganttCatFilter === "ALL" || r.category === ganttCatFilter;
+        const matchAsg = ganttAssigneeFilter === "ALL" || r.assigneeId === ganttAssigneeFilter;
+        return matchCat && matchAsg;
+      });
+
+      const expandedFiltered = [];
+      const seenIds = new Set();
+      filtered.forEach(r => {
+        if (r.parentRigId) return;
+        if (!seenIds.has(r.id)) {
+          expandedFiltered.push(r);
+          seenIds.add(r.id);
+        }
+        if (r.isMasterGroup && !collapsedMasterIds.has(r.id)) {
+          getChildRigs(r.id).forEach(ch => {
+            if (!seenIds.has(ch.id)) {
+              expandedFiltered.push(ch);
+              seenIds.add(ch.id);
+            }
           });
-        } else {
-          last.count++;
         }
       });
+      filtered.forEach(r => {
+        if (!seenIds.has(r.id)) {
+          expandedFiltered.push(r);
+          seenIds.add(r.id);
+        }
+      });
+      filtered = expandedFiltered;
 
-      const distinctYears = [...new Set(days.map(d => d.year))];
+      const todayStr = todayISO(0);
+      const todayObj = new Date();
+      let minStart = todayISO(-10);
+      filtered.forEach(r => { if (r.startDate && r.startDate < minStart) minStart = r.startDate; });
 
-      const pxPerCol = ganttZoom === "days" ? 44 : 18;
-      const timelineMinWidthPx = days.length * pxPerCol;
-      const rowH = Number(ganttRowHeight) || 64;
-      const barH = Math.max(20, Math.min(48, rowH - 28));
-      const isCompactRow = rowH <= 44;
+      const sp = minStart.split("-").map(Number);
+      const originDate = new Date(sp[0], sp[1] - 1, sp[2]);
+      const originISO = `${originDate.getFullYear()}-${String(originDate.getMonth() + 1).padStart(2, "0")}-${String(originDate.getDate()).padStart(2, "0")}`;
 
-      const markers = state.timelineMarkers || [];
-      const rowEntries = [];
-      const groupRowIndexMap = new Map();
-      const visibleList = list.filter(r => !r.parentRigId || r.isMasterGroup);
+      const endBoundary = new Date(Number(ganttEndYear) || 2040, 11, 31);
+      const totalDays = Math.max(365, Math.round((endBoundary - originDate) / 86400000) + 1);
 
-      visibleList.forEach((r) => {
-        if (ganttOverlapMode && r.timelineRowGroupId) {
-          if (groupRowIndexMap.has(r.timelineRowGroupId)) {
-            rowEntries[groupRowIndexMap.get(r.timelineRowGroupId)].rigs.push(r);
-            return;
+      const monthsList = [];
+      let mCursor = new Date(originDate.getFullYear(), originDate.getMonth(), 1);
+      while (mCursor <= endBoundary) {
+        const y = mCursor.getFullYear();
+        const m = mCursor.getMonth();
+        const mStart = new Date(Math.max(originDate.getTime(), new Date(y, m, 1).getTime()));
+        const mEnd = new Date(Math.min(endBoundary.getTime(), new Date(y, m + 1, 0).getTime()));
+        const startDayIdx = Math.round((mStart - originDate) / 86400000);
+        const spanDays = Math.round((mEnd - mStart) / 86400000) + 1;
+        monthsList.push({
+          year: y,
+          month: m,
+          label: `${MONTH_NAMES_ES[m]} ${y}`,
+          shortLabel: `${MONTH_SHORT_ES[m]} ${String(y).slice(-2)}`,
+          startDayIdx,
+          spanDays,
+          isCurrentMonth: y === todayObj.getFullYear() && m === todayObj.getMonth()
+        });
+        mCursor = new Date(y, m + 1, 1);
+      }
+
+      const yearsList = [];
+      for (let y = originDate.getFullYear(); y <= Number(ganttEndYear); y++) {
+        const yStart = new Date(Math.max(originDate.getTime(), new Date(y, 0, 1).getTime()));
+        const yEnd = new Date(Math.min(endBoundary.getTime(), new Date(y, 11, 31).getTime()));
+        const startDayIdx = Math.round((yStart - originDate) / 86400000);
+        const spanDays = Math.round((yEnd - yStart) / 86400000) + 1;
+        yearsList.push({ year: y, startDayIdx, spanDays });
+      }
+
+      const pxPerDay = ganttZoom === "days" ? 28 : (ganttZoom === "months" ? 6 : 2.2);
+      const timelineWidthPx = Math.max(1100, Math.round(totalDays * pxPerDay));
+      const allMarkers = state.timelineMarkers || [];
+
+      const displayUnits = [];
+      if (ganttOverlapMode) {
+        const usedIds = new Set();
+        filtered.forEach(r => {
+          if (usedIds.has(r.id)) return;
+          if (r.timelineRowGroupId) {
+            const members = filtered.filter(x => x.timelineRowGroupId === r.timelineRowGroupId);
+            if (members.length > 1) {
+              members.forEach(x => usedIds.add(x.id));
+              displayUnits.push({ type: "group", groupId: r.timelineRowGroupId, primaryRig: members[0], rigs: members });
+              return;
+            }
           }
-          const idx = rowEntries.length;
-          groupRowIndexMap.set(r.timelineRowGroupId, idx);
-          rowEntries.push({ primaryRig: r, rigs: [r], groupId: r.timelineRowGroupId });
-        } else {
-          rowEntries.push({ primaryRig: r, rigs: [r], groupId: r.timelineRowGroupId || null });
+          usedIds.add(r.id);
+          displayUnits.push({ type: "single", primaryRig: r, rigs: [r] });
+        });
+      } else {
+        filtered.forEach(r => displayUnits.push({ type: "single", primaryRig: r, rigs: [r] }));
+      }
+
+      const yearOptions = [];
+      for (let y = originDate.getFullYear(); y <= Number(ganttEndYear); y++) {
+        yearOptions.push(`<option value="${y}" ${y === todayObj.getFullYear() ? "selected" : ""}>Ir a ${y}</option>`);
+      }
+
+      let topHeaderHtml = "";
+      if (ganttZoom === "days") {
+        const dayCols = [];
+        for (let i = 0; i < totalDays; i++) {
+          const d = new Date(originDate); d.setDate(d.getDate() + i);
+          const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+          const isWknd = d.getDay() === 0 || d.getDay() === 6;
+          const isFirstOfYear = d.getMonth() === 0 && d.getDate() === 1;
+          dayCols.push(`
+            <div class="gantt-day-header-col ${isWknd ? 'weekend' : ''} ${iso === todayStr ? 'today' : ''}"
+                 ${isFirstOfYear ? `data-year="${d.getFullYear()}"` : ""}
+                 style="flex:none;width:${pxPerDay}px;"
+                 title="${iso} — Hacé clic para agregar un marcador">
+              ${d.getDate()}
+            </div>
+          `);
         }
-      });
+        topHeaderHtml = `
+          <div class="gantt-header-stack">
+            <div class="gantt-months-row">
+              ${monthsList.map(mb => `
+                <div class="gantt-month-block"
+                     data-year="${mb.year}"
+                     style="flex:none;width:${mb.spanDays * pxPerDay}px;${mb.isCurrentMonth ? 'background:rgba(24,134,240,0.22);color:#fff;' : ''}">
+                  ${mb.label}
+                </div>
+              `).join("")}
+            </div>
+            <div class="gantt-days-row">${dayCols.join("")}</div>
+          </div>
+        `;
+      } else if (ganttZoom === "months") {
+        topHeaderHtml = `
+          <div class="gantt-header-stack">
+            <div class="gantt-months-row">
+              ${yearsList.map(yb => `
+                <div class="gantt-month-block"
+                     data-year="${yb.year}"
+                     style="flex:none;width:${yb.spanDays * pxPerDay}px;${yb.year === todayObj.getFullYear() ? 'background:rgba(24,134,240,0.22);color:#fff;' : ''}">
+                  AÑO ${yb.year}
+                </div>
+              `).join("")}
+            </div>
+            <div class="gantt-days-row">
+              ${monthsList.map(mb => `
+                <div class="gantt-day-header-col ${mb.isCurrentMonth ? 'today' : ''}"
+                     style="flex:none;width:${mb.spanDays * pxPerDay}px;font-size:11px;padding:6px 2px;"
+                     title="${mb.label}">
+                  ${MONTH_SHORT_ES[mb.month]}
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        `;
+      } else {
+        topHeaderHtml = `
+          <div class="gantt-header-stack">
+            <div class="gantt-months-row">
+              <div class="gantt-month-block" style="width:100%;text-align:left;padding-left:14px;">
+                📆 PANORAMA ANUAL CONTINUO (${originDate.getFullYear()} – ${ganttEndYear})
+              </div>
+            </div>
+            <div class="gantt-days-row">
+              ${yearsList.map(yb => `
+                <div class="gantt-day-header-col ${yb.year === todayObj.getFullYear() ? 'today' : ''}"
+                     data-year="${yb.year}"
+                     style="flex:none;width:${yb.spanDays * pxPerDay}px;font-size:12px;padding:7px 4px;font-weight:800;">
+                  ${yb.year}
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        `;
+      }
+
+      const bgColumnsHtml = ganttZoom === "days"
+        ? (() => {
+            const arr = [];
+            for (let i = 0; i < totalDays; i++) {
+              const d = new Date(originDate); d.setDate(d.getDate() + i);
+              const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+              const isWknd = d.getDay() === 0 || d.getDay() === 6;
+              arr.push(`<div class="gantt-day-col ${isWknd ? 'weekend' : ''} ${iso === todayStr ? 'today' : ''} ${isAdmin() ? 'clickable-cell' : ''}" style="flex:none;width:${pxPerDay}px;"></div>`);
+            }
+            return arr.join("");
+          })()
+        : monthsList.map(mb => `
+            <div class="gantt-day-col ${mb.isCurrentMonth ? 'today' : ''} ${isAdmin() ? 'clickable-cell' : ''}"
+                 style="flex:none;width:${mb.spanDays * pxPerDay}px;${mb.month === 0 ? 'border-left:1px solid rgba(56,189,248,0.35);' : ''}"></div>
+          `).join("");
+
+      const compactClass = ganttRowHeight < 50 ? "compact-row" : "";
+      const barH = Math.max(20, Math.min(36, Math.round(ganttRowHeight * 0.44)));
 
       el.innerHTML = `
-        <div class="panel" style="--gantt-row-h:${rowH}px;--gantt-bar-h:${barH}px;">
+        <div class="panel" style="--gantt-row-h:${ganttRowHeight}px; --gantt-bar-h:${barH}px;">
           <div class="panel-header">
-            <div class="panel-title">📅 Timeline Gantt (Desde Hoy hasta ${endYearTarget})</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-              <button type="button" class="btn btn-sm btn-primary" onclick="scrollGanttToYear('TODAY')">📍 Ir a Hoy</button>
-              <select onchange="if(this.value) scrollGanttToYear(Number(this.value))" style="padding:5px 9px;font-size:12px;">
-                <option value="">🗓️ Ir a Año...</option>
-                ${distinctYears.map(yr => `<option value="${yr}">Año ${yr}</option>`).join("")}
-              </select>
-              <select onchange="ganttEndYear=Number(this.value);preserveGanttScrollAndRender()" style="padding:5px 9px;font-size:12px;">
-                ${[2026, 2027, 2028, 2030, 2035, 2040, 2050].map(yr => `<option value="${yr}" ${ganttEndYear===yr?"selected":""}>Hasta ${yr}</option>`).join("")}
-              </select>
-              <button type="button" class="btn btn-sm ${ganttZoom==='days'?'btn-primary':''}" onclick="ganttZoom='days';preserveGanttScrollAndRender()">🔍 Vista Días</button>
-              <button type="button" class="btn btn-sm ${ganttZoom==='months'?'btn-primary':''}" onclick="ganttZoom='months';preserveGanttScrollAndRender()">🗓️ Vista Meses</button>
-              <div style="display:inline-flex;align-items:center;gap:4px;background:var(--bg-input);border:1px solid var(--border);border-radius:7px;padding:2px 6px;">
-                <span style="font-size:11px;color:var(--text-muted);">Alto fila:</span>
-                <button type="button" class="btn btn-sm" style="padding:2px 7px;" title="Reducir alto de filas" onclick="changeGanttRowHeight(-8)">-</button>
-                <span style="font-size:11px;font-weight:700;min-width:34px;text-align:center;">${rowH}px</span>
-                <button type="button" class="btn btn-sm" style="padding:2px 7px;" title="Aumentar alto de filas" onclick="changeGanttRowHeight(8)">+</button>
-              </div>
-              ${isAdmin() ? `
-                <button type="button" class="btn btn-sm ${ganttOverlapMode?'btn-primary':''}" onclick="ganttOverlapMode=!ganttOverlapMode;preserveGanttScrollAndRender()" title="Permite superponer o apilar barras de distintas tareas en una misma fila">
-                  ${ganttOverlapMode ? "📚 Superposición: ON" : "📚 Superposición: OFF"}
-                </button>
-                <button type="button" class="btn btn-sm ${ganttPinMode?'btn-danger':''}" onclick="ganttPinMode=!ganttPinMode;preserveGanttScrollAndRender()">
-                  ${ganttPinMode ? "🚩 Modo Marcador: ACTIVO (Clic en tarea)" : "🚩 Agregar Marcador"}
-                </button>
-              ` : ""}
               <select onchange="ganttCatFilter=this.value;preserveGanttScrollAndRender()">
                 <option value="ALL">Todas las categorías</option>
-                <option value="Personaje Principal" ${ganttCatFilter==="Personaje Principal"?"selected":""}>Personaje Principal</option>
-                <option value="Personaje Secundario" ${ganttCatFilter==="Personaje Secundario"?"selected":""}>Personaje Secundario</option>
-                <option value="Vehículo" ${ganttCatFilter==="Vehículo"?"selected":""}>Vehículo</option>
-                <option value="Custom" ${ganttCatFilter==="Custom"?"selected":""}>Custom</option>
-                ${TIMELINE_CATEGORIES.map(tc => `<option value="${tc}" ${ganttCatFilter===tc?"selected":""}>${tc}</option>`).join("")}
+                ${TIMELINE_CATEGORIES.map(c => `<option value="${c}" ${ganttCatFilter===c?"selected":""}>${c}</option>`).join("")}
               </select>
               <select onchange="ganttAssigneeFilter=this.value;preserveGanttScrollAndRender()">
-                <option value="ALL">Todo el equipo</option>
+                <option value="ALL">Todos los riggers</option>
                 ${state.team.map(t => `<option value="${t.id}" ${ganttAssigneeFilter===t.id?"selected":""}>${t.name}</option>`).join("")}
               </select>
+              <div style="display:flex;align-items:center;gap:4px;background:var(--bg-input);border:1px solid var(--border);border-radius:7px;padding:3px 6px;">
+                <span style="font-size:11px;color:var(--text-muted);padding:0 4px;">Zoom:</span>
+                <button class="btn btn-sm ${ganttZoom==='days'?'btn-primary':''}" style="padding:3px 8px;" onclick="ganttZoom='days';preserveGanttScrollAndRender()">Días</button>
+                <button class="btn btn-sm ${ganttZoom==='months'?'btn-primary':''}" style="padding:3px 8px;" onclick="ganttZoom='months';preserveGanttScrollAndRender()">Meses</button>
+                <button class="btn btn-sm ${ganttZoom==='years'?'btn-primary':''}" style="padding:3px 8px;" onclick="ganttZoom='years';preserveGanttScrollAndRender()">Años</button>
+              </div>
+              <div style="display:flex;align-items:center;gap:4px;background:var(--bg-input);border:1px solid var(--border);border-radius:7px;padding:3px 6px;" title="Agrandar o achicar el alto vertical de las filas">
+                <span style="font-size:11px;color:var(--text-muted);padding:0 4px;">Alto fila:</span>
+                <button class="btn btn-sm" style="padding:2px 7px;" onclick="changeGanttRowHeight(-8)" title="Más compacto (−)">−</button>
+                <span style="font-size:11px;font-weight:700;min-width:32px;text-align:center;">${ganttRowHeight}px</span>
+                <button class="btn btn-sm" style="padding:2px 7px;" onclick="changeGanttRowHeight(8)" title="Más alto (+)">+</button>
+              </div>
+              <select onchange="scrollGanttToYear(this.value)" title="Saltar directamente a un año">
+                <option value="TODAY">📍 Ir a Hoy (${todayObj.getFullYear()})</option>
+                ${yearOptions.join("")}
+              </select>
+              <select onchange="ganttEndYear=Number(this.value);preserveGanttScrollAndRender()" title="Año límite de la línea de tiempo">
+                <option value="2035" ${ganttEndYear===2035?"selected":""}>Hasta 2035</option>
+                <option value="2040" ${ganttEndYear===2040?"selected":""}>Hasta 2040</option>
+                <option value="2050" ${ganttEndYear===2050?"selected":""}>Hasta 2050</option>
+              </select>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              ${isAdmin() ? `
+                <button class="btn btn-sm" style="border-color:var(--cyan);color:var(--cyan);" onclick="openGroupMasterModal()">
+                  📦 Agrupar Tareas
+                </button>
+                <button class="btn btn-sm ${ganttOverlapMode ? 'btn-primary' : ''}" onclick="ganttOverlapMode=!ganttOverlapMode;preserveGanttScrollAndRender()" title="Permite arrastrar barras a la misma fila para ver múltiples tareas simultáneas en la misma línea">
+                  ${ganttOverlapMode ? '📚 Fila Compartida: ON' : '📚 Fila Compartida: OFF'}
+                </button>
+                <button class="btn btn-sm ${ganttPinMode ? 'btn-danger' : ''}" onclick="ganttPinMode=!ganttPinMode;preserveGanttScrollAndRender()" title="Activá este modo y hacé clic sobre cualquier punto de una barra para ponerle un marcador">
+                  ${ganttPinMode ? '🎯 Modo Marcador ACTIVO (clic en barra)' : '🚩 + Marcador en Barra'}
+                </button>
+                <button class="btn btn-save btn-sm" onclick="commitSave('Timeline guardado')">💾 Guardar</button>
+              ` : ""}
             </div>
           </div>
 
-          <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;margin-bottom:10px;color:var(--text-muted);">
-            <span><strong style="color:#10b981">■</strong> Baja</span>
-            <span><strong style="color:#f59e0b">■</strong> Media</span>
-            <span><strong style="color:#f97316">■</strong> Alta</span>
-            <span><strong style="color:#8b5cf6">■</strong> Muy Alta</span>
-            <span><strong style="color:var(--red)">■</strong> Borde Rojo = Atrasado</span>
-            <span style="color:var(--cyan);">💡 Arrastrá la barra para moverla o superponerla en otra fila, o arrastrá sus bordes izquierdo/derecho para cambiar inicio/duración · Rueda del mouse o clic central para navegar · Clic en el espacio vacío de una fila para crear marcador con notas.</span>
-          </div>
-
           <div class="gantt-container">
-            <div class="gantt-grid" style="min-width:${260 + timelineMinWidthPx}px;">
+            <div class="gantt-grid" style="min-width:${260 + timelineWidthPx}px;">
               <div class="gantt-header">
-                <div class="gantt-info">Asset / Responsable</div>
-                <div class="gantt-timeline-cell">
-                  <div class="gantt-header-stack" style="width:${timelineMinWidthPx}px;">
-                    <div class="gantt-months-row">
-                      ${monthBlocks.map(mb => `
-                        <div class="gantt-month-block" data-year="${mb.year}" style="width:${mb.count * pxPerCol}px;flex:none;">
-                          ${mb.label}
-                        </div>
-                      `).join("")}
-                    </div>
-                    <div class="gantt-days-row">
-                      ${days.map(d => `
-                        <div class="gantt-day-header-col ${d.isWeekend ? 'weekend' : ''} ${d.isToday ? 'today' : ''}"
-                             style="width:${pxPerCol}px;flex:none;"
-                             title="${d.iso}"
-                             onclick="${isAdmin() ? `openMarkerModal('', '${d.iso}', '')` : ''}">
-                          ${ganttZoom === "days" ? d.dayNum : (d.dayNum === 1 || d.dayNum === 15 ? d.dayNum : "")}
-                        </div>
-                      `).join("")}
-                    </div>
-                  </div>
+                <div class="gantt-info">Asset / Categoría / Carpeta</div>
+                <div class="gantt-timeline-cell" style="width:${timelineWidthPx}px;">
+                  ${topHeaderHtml}
                 </div>
               </div>
 
-              ${rowEntries.map(entry => {
-                const r = entry.primaryRig;
-                const m = calcRigMetrics(r);
-                const isStacked = entry.rigs.length > 1;
-                const children = r.isMasterGroup ? getChildRigs(r.id) : [];
-                const isMasterExpanded = !collapsedMasterIds.has(r.id);
+              ${displayUnits.map(unit => {
+                const isGroup = unit.type === "group";
+                const r = unit.primaryRig;
+                const unitRigs = unit.rigs;
+                const unitRigIds = new Set(unitRigs.map(x => x.id));
+                const rowMarkers = allMarkers.filter(mk => unitRigIds.has(mk.rigId));
+                const rowHeightStyle = isGroup ? `min-height:${Math.max(ganttRowHeight, 34 + unitRigs.length * (barH + 6))}px;` : "";
+                const isSubtask = !isGroup && Boolean(r.parentRigId);
+                const isMaster = !isGroup && Boolean(r.isMasterGroup);
+                const masterChildren = isMaster ? getChildRigs(r.id) : [];
+                const isMasterExpanded = isMaster && !collapsedMasterIds.has(r.id);
 
-                const mainRowHtml = `
-                  <div class="gantt-row ${isCompactRow ? 'compact-row' : ''} ${r.isMasterGroup ? 'master-row' : ''}"
-                       data-rig-id="${r.id}"
+                return `
+                  <div class="gantt-row ${compactClass} ${isMaster ? 'master-row' : ''} ${isSubtask ? 'subtask-row' : ''}"
                        ondragover="onGanttRowDragOver(event)"
                        ondragleave="onGanttRowDragLeave(event)"
-                       ondrop="onGanttRowDrop(event, '${r.id}', '${originISO}', ${days.length})">
-                    <div class="gantt-info">
-                      <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
-                        <div style="display:flex;align-items:center;gap:4px;min-width:0;flex:1;">
-                          ${isAdmin() ? `<span class="gantt-row-drag-handle" draggable="true" title="Arrastrar fila para reordenar" ondragstart="onGanttRowDragStart(event, '${r.id}')">⋮⋮</span>` : ""}
-                          ${r.isMasterGroup ? `<button type="button" class="master-toggle-btn" title="Expandir o colapsar subtareas" onclick="event.stopPropagation();toggleMasterExpand('${r.id}')">${isMasterExpanded ? '▼' : '▶'} ${children.length}</button>` : ""}
-                          <a href="#/rig/${r.id}" style="color:#fff;font-weight:700;text-decoration:none;font-size:${r.isMasterGroup ? '13.5px' : '12.5px'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.isMasterGroup ? '📦 ' : ''}${r.name}</a>
+                       ondrop="onGanttRowDrop(event, '${r.id}', '${originISO}', ${totalDays})">
+                    <div class="gantt-info" style="${rowHeightStyle}">
+                      ${isGroup ? `
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+                          <div style="display:flex;align-items:center;min-width:0;gap:4px;">
+                            ${isAdmin() ? `<span class="gantt-row-drag-handle" draggable="true" ondragstart="onGanttRowDragStart(event, '${r.id}')" title="Arrastrar fila hacia arriba o abajo">⋮⋮</span>` : ""}
+                            <span style="font-size:11px;font-weight:800;color:var(--cyan);">📚 ${unitRigs.length} tareas en fila</span>
+                          </div>
                         </div>
-                        <span class="badge ${complexityClass(r.complexity)}" style="padding:1px 6px;font-size:10px;">${r.complexity}</span>
-                      </div>
-                      <div class="gantt-row-controls" style="display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:11px;color:var(--text-dim);">
-                        <span>${isStacked ? `📚 ${entry.rigs.length} tareas superpuestas` : `${getAssigneeName(r.assigneeId)} · ${m.totalEstDays}d`}</span>
-                        ${isAdmin() ? `<button type="button" class="btn btn-sm" style="padding:1px 5px;font-size:10px;" title="Agregar marcador en esta fila" onclick="event.stopPropagation();openMarkerModal('', '${todayISO(0)}', '${r.id}')">+🚩</button>` : ""}
-                      </div>
-                      ${isStacked ? `
-                        <div style="display:flex;gap:3px;flex-wrap:wrap;margin-top:2px;">
-                          ${entry.rigs.map(sr => `
-                            <span style="display:inline-flex;align-items:center;gap:3px;background:var(--bg-card);border:1px solid var(--border-light);border-radius:4px;padding:0 5px;font-size:10px;color:var(--cyan);">
-                              ${sr.name}
-                              ${isAdmin() && sr.id !== r.id ? `<button type="button" onclick="event.stopPropagation();detachRigFromRowGroup('${sr.id}')" title="Separar a su fila" style="background:none;border:none;color:#fca5a5;cursor:pointer;font-weight:800;padding:0;">×</button>` : ""}
-                            </span>
+                        <div style="display:flex;flex-direction:column;gap:3px;margin-top:3px;">
+                          ${unitRigs.map(ur => `
+                            <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;background:rgba(255,255,255,0.04);padding:2px 6px;border-radius:4px;">
+                              <a href="#/rig/${ur.id}" style="color:#fff;font-weight:700;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${ur.name}</a>
+                              <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+                                <span style="color:var(--text-dim);font-size:10px;">${ur.startDate.slice(5)}</span>
+                                ${isAdmin() ? `<button type="button" class="btn btn-sm" style="padding:0 4px;font-size:10px;line-height:1.3;" title="Separar a su propia fila" onclick="detachRigFromRowGroup('${ur.id}')">📤</button>` : ""}
+                              </div>
+                            </div>
                           `).join("")}
                         </div>
-                      ` : ""}
+                      ` : `
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+                          <div style="display:flex;align-items:center;min-width:0;gap:5px;">
+                            ${isAdmin() ? `<span class="gantt-row-drag-handle" draggable="true" ondragstart="onGanttRowDragStart(event, '${r.id}')" title="Arrastrar fila hacia arriba o abajo">⋮⋮</span>` : ""}
+                            ${isMaster ? `<button type="button" class="master-toggle-btn" onclick="toggleMasterExpand('${r.id}')" title="${isMasterExpanded ? 'Contraer subtareas' : 'Desplegar subtareas'}">${isMasterExpanded ? '▼' : '▶'} ${masterChildren.length}</button>` : ""}
+                            ${isSubtask ? `<span style="color:var(--cyan);font-size:11px;font-weight:800;">↳</span>` : ""}
+                            <a href="#/rig/${r.id}" style="color:#fff;font-weight:700;text-decoration:none;font-size:${ganttRowHeight < 50 ? '12px' : '13px'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${isMaster ? '📦 ' : ''}${r.name}</a>
+                          </div>
+                          ${isAdmin() ? `
+                            <div style="display:flex;gap:3px;flex-shrink:0;">
+                              ${isMaster ? `<button type="button" class="btn btn-sm" style="padding:1px 5px;font-size:10px;" title="Editar subtareas del grupo" onclick="openGroupMasterModal('${r.id}')">✏️</button>` : ""}
+                              ${isSubtask ? `<button type="button" class="btn btn-sm" style="padding:1px 5px;font-size:10px;" title="Sacar del grupo" onclick="removeSubtaskFromMaster('${r.id}')">📤</button>` : ""}
+                              <button type="button" class="btn btn-sm" style="padding:1px 5px;font-size:10px;" title="Agregar marcador en ${r.name}" onclick="openMarkerModal('', '${r.startDate}', '${r.id}')">🚩</button>
+                            </div>
+                          ` : ""}
+                        </div>
+                        <div class="gantt-row-controls" style="display:flex;align-items:center;gap:4px;margin-top:2px;flex-wrap:wrap;">
+                          ${isAdmin() ? `
+                            <select onchange="updateGanttRowCategory('${r.id}', this.value)" style="padding:2px 5px;font-size:10.5px;border-radius:5px;background:var(--bg-input);color:var(--cyan);border:1px solid var(--border);font-weight:700;">
+                              ${!TIMELINE_CATEGORIES.includes(r.category) ? `<option value="${r.category}" selected>${r.category}</option>` : ""}
+                              ${TIMELINE_CATEGORIES.map(c => `<option value="${c}" ${r.category===c?"selected":""}>${c}</option>`).join("")}
+                            </select>
+                            <select onchange="updateGanttRowFolder('${r.id}', this.value)" style="padding:2px 5px;font-size:10.5px;border-radius:5px;background:var(--bg-input);color:var(--text-muted);border:1px solid var(--border);max-width:120px;">
+                              <option value="">Sin carpeta</option>
+                              ${(state.rigFolders || []).map(f => `<option value="${f.id}" ${r.folderId===f.id?"selected":""}>📁 ${f.name}</option>`).join("")}
+                            </select>
+                          ` : `
+                            <span style="font-size:11px;color:var(--cyan);font-weight:700;">${r.category}</span>
+                            <span style="font-size:10.5px;color:var(--text-dim);">· 📁 ${getRigFolderName(r.folderId)}</span>
+                          `}
+                        </div>
+                      `}
                     </div>
-                    <div class="gantt-timeline-cell">
-                      <div class="gantt-days-bg" style="width:${timelineMinWidthPx}px;">
-                        ${days.map(d => `<div class="gantt-day-col ${d.isWeekend ? 'weekend' : ''} ${d.isToday ? 'today' : ''} ${isAdmin() ? 'clickable-cell' : ''}" style="width:${pxPerCol}px;flex:none;" title="${d.iso}${isAdmin() ? ' — Clic para agregar marcador' : ''}" onclick="${isAdmin() ? `onTimelineBgClick(event, '${r.id}', '${originISO}', ${days.length})` : ''}"></div>`).join("")}
+                    <div class="gantt-timeline-cell" style="width:${timelineWidthPx}px;${rowHeightStyle}">
+                      <div class="gantt-days-bg" onclick="onTimelineBgClick(event, '${r.id}', '${originISO}', ${totalDays})">
+                        ${bgColumnsHtml}
                       </div>
 
-                      ${entry.rigs.map((barRig, barIdx) => {
-                        const bm = calcRigMetrics(barRig);
-                        const startIdx = Math.round((new Date(barRig.startDate + "T00:00:00") - new Date(originISO + "T00:00:00")) / msPerDay);
-                        const endIdx = Math.round((new Date(bm.endDate + "T00:00:00") - new Date(originISO + "T00:00:00")) / msPerDay);
-                        const span = Math.max(1, endIdx - startIdx + 1);
-                        const leftPct = (startIdx / days.length) * 100;
-                        const widthPct = (span / days.length) * 100;
-                        const rigMarkers = markers.filter(mk => mk.rigId === barRig.id);
-                        const stackedBottomPx = 6 + (barIdx * (barH + 4));
+                      ${rowMarkers.map(mk => {
+                        const mkParts = mk.date.split("-").map(Number);
+                        const mkDateObj = new Date(mkParts[0], mkParts[1] - 1, mkParts[2]);
+                        const mkOffset = Math.round((mkDateObj - originDate) / 86400000);
+                        if (mkOffset < 0 || mkOffset >= totalDays) return "";
+                        const mkLeftPx = (mkOffset + 0.5) * pxPerDay;
+                        const pinColor = mk.color || "#ef4444";
+                        const targetBarIdx = isGroup ? Math.max(0, unitRigs.findIndex(x => x.id === mk.rigId)) : 0;
+                        const pinBottomPx = 6 + (targetBarIdx * (barH + 4)) + barH + 2;
+                        return `
+                          <div class="gantt-task-pin"
+                               style="left:${mkLeftPx}px;bottom:${pinBottomPx}px;background:${pinColor};border-color:${pinColor};"
+                               title="🚩 ${mk.title} (${mk.date})${mk.notes ? ' — ' + mk.notes : ''} (Clic para ver/editar)"
+                               onclick="event.stopPropagation();openMarkerModal('${mk.id}')">
+                            🚩 ${mk.title}
+                          </div>
+                        `;
+                      }).join("")}
+
+                      ${unitRigs.map((ur, barIdx) => {
+                        const um = calcRigMetrics(ur);
+                        const spRig = ur.startDate.split("-").map(Number);
+                        const epRig = um.endDate.split("-").map(Number);
+                        const sDateObj = new Date(spRig[0], spRig[1] - 1, spRig[2]);
+                        const eDateObj = new Date(epRig[0], epRig[1] - 1, epRig[2]);
+                        const startOffset = Math.max(0, Math.round((sDateObj - originDate) / 86400000));
+                        const endOffset = Math.min(totalDays - 1, Math.round((eDateObj - originDate) / 86400000));
+                        const spanCols = Math.max(1, endOffset - startOffset + 1);
+                        const leftPx = startOffset * pxPerDay;
+                        const widthPx = Math.max(24, spanCols * pxPerDay);
+                        const barBottomPx = 6 + (barIdx * (barH + 4));
+                        const urIsMaster = Boolean(ur.isMasterGroup);
+                        const urChildrenCount = urIsMaster ? getChildRigs(ur.id).length : 0;
 
                         return `
-                          <div class="gantt-bar ${bm.isLate ? 'late' : ''} ${ganttPinMode ? 'pin-mode' : ''} ${barRig.isMasterGroup ? 'master-bar' : ''}"
-                               style="left:${leftPct}%;width:${widthPct}%;bottom:${stackedBottomPx}px;background:${complexityColorHex(barRig.complexity)};${barIdx > 0 ? 'box-shadow:0 3px 10px rgba(0,0,0,0.65);border:1.5px solid rgba(255,255,255,0.55);' : ''}"
+                          <div class="gantt-bar ${um.isLate ? 'late' : ''} ${ganttPinMode ? 'pin-mode' : ''} ${urIsMaster ? 'master-bar' : ''}"
+                               style="left:${leftPx}px;width:${widthPx}px;bottom:${barBottomPx}px;background:${complexityColorHex(ur.complexity)};"
                                draggable="${isAdmin()}"
-                               ondragstart="if(event.target.classList.contains('gantt-resize-handle')){event.preventDefault();return false;} draggedGanttBarRigId='${barRig.id}'; draggedGanttRowId=null; dragStartX=event.clientX; event.dataTransfer.setData('text/plain','BAR:'+barRig.id);"
-                               ondragend="draggedGanttBarRigId=null;"
-                               onclick="onBarClickWithPinCheck(event, '${barRig.id}', '${originISO}', ${days.length})"
-                               oncontextmenu="onBarRightClickPin(event, '${barRig.id}', '${originISO}', ${days.length})"
-                               title="${barRig.name} (${barRig.startDate} → ${bm.endDate}, ${bm.totalEstDays}d) — Arrastrá para mover/superponer o bordes para redimensionar">
-                            ${isAdmin() ? `<span class="gantt-resize-handle left" title="Arrastrar borde izquierdo para cambiar fecha de inicio" onmousedown="startGanttBarResize(event, '${barRig.id}', 'left', ${days.length})"></span>` : ""}
-                            <span style="overflow:hidden;text-overflow:ellipsis;padding:0 4px;">${barRig.isMasterGroup ? '📦 ' : ''}${barRig.name} (${bm.progress}%)</span>
-                            <span style="padding-right:2px;">${bm.totalEstDays}d</span>
-                            ${isAdmin() ? `<span class="gantt-resize-handle right" title="Arrastrar borde derecho para cambiar duración / entrega" onmousedown="startGanttBarResize(event, '${barRig.id}', 'right', ${days.length})"></span>` : ""}
+                               ondragstart="dragGanttStart(event, '${ur.id}')"
+                               ondragend="dragGanttEnd(event, '${ur.id}', ${totalDays})"
+                               oncontextmenu="onBarRightClickPin(event, '${ur.id}', '${originISO}', ${totalDays})"
+                               onclick="onBarClickWithPinCheck(event, '${ur.id}', '${originISO}', ${totalDays})"
+                               title="${ur.name} | ${ur.startDate} → ${um.endDate} (${um.totalEstDays}d) | Arrastrá extremos para alargar/acortar, arrastrá barra a otra fila para superponer, o Alt+Clic para poner marcador">
+                            ${isAdmin() && !urIsMaster ? `<div class="gantt-resize-handle left" title="Arrastrar para cambiar fecha de inicio" onmousedown="startBarResize(event, '${ur.id}', 'left', '${originISO}', ${totalDays})" onclick="event.stopPropagation()"></div>` : ""}
+                            <span style="padding:0 4px;overflow:hidden;text-overflow:ellipsis;">${urIsMaster ? `📦 ${ur.name} (${urChildrenCount})` : `${isGroup ? ur.name + ' · ' : ''}${um.totalEstDays}d (${um.progress}%)`}</span>
+                            ${isAdmin() && !urIsMaster ? `<div class="gantt-resize-handle right" title="Arrastrar para alargar o acortar duración" onmousedown="startBarResize(event, '${ur.id}', 'right', '${originISO}', ${totalDays})" onclick="event.stopPropagation()"></div>` : ""}
                           </div>
-
-                          ${rigMarkers.map((mk, mIdx) => {
-                            const mkIdx = Math.round((new Date(mk.date + "T00:00:00") - new Date(originISO + "T00:00:00")) / msPerDay);
-                            if (mkIdx < 0 || mkIdx >= days.length) return "";
-                            const pinLeftPct = ((mkIdx + 0.5) / days.length) * 100;
-                            const pinColor = mk.color || "#ef4444";
-                            const pinBottomPx = stackedBottomPx + barH + 6 + (mIdx * 24);
-                            return `
-                              <div class="gantt-task-pin"
-                                   style="left:${pinLeftPct}%;bottom:${pinBottomPx}px;background:${pinColor};border-color:${pinColor};"
-                                   title="🚩 ${mk.title} (${mk.date})${mk.notes ? ' — ' + mk.notes : ''}"
-                                   onclick="event.stopPropagation();openMarkerModal('${mk.id}')">
-                                <span>🚩</span>
-                                <span>${mk.title}</span>
-                              </div>
-                            `;
-                          }).join("")}
                         `;
                       }).join("")}
                     </div>
                   </div>
                 `;
-
-                if (r.isMasterGroup && isMasterExpanded && children.length > 0) {
-                  const subRowsHtml = children.map(ch => {
-                    const cm = calcRigMetrics(ch);
-                    const cStartIdx = Math.round((new Date(ch.startDate + "T00:00:00") - new Date(originISO + "T00:00:00")) / msPerDay);
-                    const cEndIdx = Math.round((new Date(cm.endDate + "T00:00:00") - new Date(originISO + "T00:00:00")) / msPerDay);
-                    const cSpan = Math.max(1, cEndIdx - cStartIdx + 1);
-                    const cLeftPct = (cStartIdx / days.length) * 100;
-                    const cWidthPct = (cSpan / days.length) * 100;
-                    return `
-                      <div class="gantt-row subtask-row ${isCompactRow ? 'compact-row' : ''}" data-rig-id="${ch.id}">
-                        <div class="gantt-info">
-                          <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
-                            <a href="#/rig/${ch.id}" style="color:#bae6fd;font-weight:600;text-decoration:none;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">↳ ${ch.name}</a>
-                            <span class="badge ${complexityClass(ch.complexity)}" style="padding:1px 5px;font-size:9.5px;">${ch.complexity}</span>
-                          </div>
-                          <div class="gantt-row-controls" style="font-size:10.5px;color:var(--text-dim);">${getAssigneeName(ch.assigneeId)} · ${cm.totalEstDays}d (${cm.progress}%)</div>
-                        </div>
-                        <div class="gantt-timeline-cell">
-                          <div class="gantt-days-bg" style="width:${timelineMinWidthPx}px;">
-                            ${days.map(d => `<div class="gantt-day-col ${d.isWeekend ? 'weekend' : ''} ${d.isToday ? 'today' : ''}" style="width:${pxPerCol}px;flex:none;"></div>`).join("")}
-                          </div>
-                          <div class="gantt-bar ${cm.isLate ? 'late' : ''}"
-                               style="left:${cLeftPct}%;width:${cWidthPct}%;bottom:6px;background:${complexityColorHex(ch.complexity)};opacity:0.92;"
-                               onclick="navigate('#/rig/${ch.id}')">
-                            <span style="overflow:hidden;text-overflow:ellipsis;padding:0 4px;">↳ ${ch.name} (${cm.progress}%)</span>
-                            <span>${cm.totalEstDays}d</span>
-                          </div>
-                        </div>
-                      </div>
-                    `;
-                  }).join("");
-                  return mainRowHtml + subRowsHtml;
-                }
-
-                return mainRowHtml;
               }).join("")}
             </div>
           </div>
+
+          <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+              <strong style="font-size:13.5px;">🚩 Marcadores Anclados sobre Tareas (${allMarkers.length})</strong>
+              <span style="font-size:12px;color:var(--text-muted);">Cada marcador aparece encima de su barra con color y anotaciones.</span>
+            </div>
+            ${allMarkers.length === 0
+              ? `<div style="color:var(--text-dim);font-size:12.5px;">No hay marcadores creados aún. Activá <strong>"🚩 + Marcador en Barra"</strong> y hacé clic en cualquier punto de una barra, o usá el ícono 🚩 junto al nombre de cada personaje.</div>`
+              : `<div class="grid-3">
+                  ${allMarkers.slice().sort((a,b) => a.date.localeCompare(b.date)).map(mk => {
+                    const rigObj = state.rigs.find(x => x.id === mk.rigId);
+                    return `
+                      <div style="background:var(--bg-card);border:1px solid var(--border);border-left:4px solid ${mk.color || '#ef4444'};border-radius:8px;padding:10px 12px;cursor:pointer;"
+                           onclick="openMarkerModal('${mk.id}')">
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                          <strong style="font-size:13px;color:#fff;">🚩 ${mk.title}</strong>
+                          <span style="font-size:11px;font-family:monospace;color:var(--cyan);">${mk.date}</span>
+                        </div>
+                        <div style="font-size:11.5px;color:#93c5fd;margin-top:2px;">Tarea: <strong>${rigObj ? rigObj.name : "Sin tarea"}</strong></div>
+                        <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">${mk.notes || "Sin anotaciones adicionales"}</div>
+                      </div>
+                    `;
+                  }).join("")}
+                </div>`
+            }
+          </div>
         </div>
       `;
-
       requestAnimationFrame(() => {
         bindGanttMiddleMousePan();
         const container = document.querySelector(".gantt-container");
@@ -4847,32 +5095,73 @@
       });
     }
 
-    let dragStartX = 0;
+    function updateGanttRowCategory(rigId, newCat) {
+      if (!isAdmin()) return;
+      const rig = state.rigs.find(r => r.id === rigId);
+      if (!rig) return;
+      rig.category = newCat;
+      markDirty();
+      preserveGanttScrollAndRender();
+      showToast(`🏷️ ${rig.name} actualizado a ${newCat}`);
+    }
+
+    function updateGanttRowFolder(rigId, newFolderId) {
+      if (!isAdmin()) return;
+      const rig = state.rigs.find(r => r.id === rigId);
+      if (!rig) return;
+      rig.folderId = newFolderId;
+      markDirty();
+      preserveGanttScrollAndRender();
+      showToast(`📁 ${rig.name} movido de carpeta`);
+    }
+
+    let dragRigId = null, dragStartX = 0;
+    function dragGanttStart(e, rigId) {
+      if (!isAdmin()) return;
+      e.stopPropagation();
+      dragRigId = rigId;
+      draggedGanttBarRigId = rigId;
+      draggedGanttRowId = null;
+      dragStartX = e.clientX;
+    }
+    function dragGanttEnd(e, rigId, totalCols) {
+      if (!isAdmin() || !dragRigId) return;
+      dragRigId = null;
+      draggedGanttBarRigId = null;
+      const rig = state.rigs.find(r => r.id === rigId);
+      const cell = e.target.closest(".gantt-timeline-cell");
+      const cellWidth = (cell ? cell.getBoundingClientRect().width : 800) || 800;
+      const deltaDays = Math.round((e.clientX - dragStartX) / (cellWidth / totalCols));
+      if (rig && deltaDays !== 0) {
+        const p = rig.startDate.split("-").map(Number);
+        const d = new Date(p[0], p[1] - 1, p[2]);
+        d.setDate(d.getDate() + deltaDays);
+        rig.startDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        markDirty();
+        preserveGanttScrollAndRender();
+        showToast(`📅 ${rig.name} movido al ${rig.startDate}`);
+      }
+    }
 
     function renderReviewsGlobal(el) {
-      const rows = [];
-      state.rigs.forEach(r => {
-        (r.layoutReviews || []).forEach(lr => rows.push({ rig: r, lr }));
-        if (r.status === "en revisión" && (!r.layoutReviews || r.layoutReviews.length === 0)) {
-          rows.push({ rig: r, lr: { round: 1, date: r.startDate, reviewer: "Pendiente asignar", estDays: 2, status: "en revisión", observations: r.notes || "", corrections: "" } });
-        }
-      });
+      const reviews = [];
+      state.rigs.forEach(r => (r.layoutReviews || []).forEach(lr => reviews.push({ rig: r, lr })));
       el.innerHTML = `
         <div class="panel">
-          <div class="panel-header"><div class="panel-title">👁️ Observaciones y Revisiones (${rows.length})</div></div>
+          <div class="panel-header"><div class="panel-title">👁️ Historial Global de Observaciones y Revisiones (${reviews.length})</div></div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Rig</th><th>Ronda</th><th>Fecha</th><th>Revisor</th><th>Estado</th><th>Observaciones / Correcciones</th><th></th></tr></thead>
+              <thead><tr><th>Asset</th><th>Ronda</th><th>Fecha</th><th>Responsable</th><th>Estado</th><th>Observaciones</th><th></th></tr></thead>
               <tbody>
-                ${rows.map(({rig, lr}) => `
+                ${reviews.map(({rig, lr}) => `
                   <tr>
                     <td><strong>${rig.name}</strong></td>
                     <td>#${lr.round}</td>
                     <td>${lr.date}</td>
-                    <td>${lr.reviewer}</td>
+                    <td>${lr.reviewer || "Director de Layout"}</td>
                     <td><span class="badge ${statusClass(lr.status)}">${lr.status}</span></td>
-                    <td style="max-width:340px;"><div>${lr.observations || "—"}</div><div style="color:#fcd34d;font-size:12px;">${lr.corrections || ""}</div></td>
-                    <td><a href="#/rig/${rig.id}" class="btn btn-sm btn-primary">Gestionar</a></td>
+                    <td>${lr.observations || "—"}</td>
+                    <td><a href="#/rig/${rig.id}" class="btn btn-sm">Ir a Ficha</a></td>
                   </tr>
                 `).join("")}
               </tbody>
@@ -4882,20 +5171,317 @@
       `;
     }
 
-    let draggedTeamMemberId = null;
+    function renderTeam(el) {
+      const folderGroups = [
+        ...(state.teamFolders || []),
+        { id: "", name: "Sin carpeta asignada", color: "#64748b", isVirtual: true }
+      ];
 
-    function getTeamFolderName(folderId) {
-      if (!folderId) return "Equipo General";
-      const f = (state.teamFolders || []).find(x => x.id === folderId);
-      return f ? f.name : "Equipo General";
+      const areaGroups = [
+        ...TEAM_AREAS,
+        { id: "", name: "Sin Área Asignada", color: "#64748b", icon: "👥", isVirtual: true }
+      ];
+
+      const renderMemberCard = (member, contextZoneType = "folder", contextZoneId = "") => {
+        const areaMeta = getTeamAreaMeta(member.area);
+        const mRoles = asArray(member.alertRoles);
+        const memberHistory = asArray(member.moveHistory);
+        const cardStyle = contextZoneType === "area"
+          ? `background:var(--bg-card);border:1px solid var(--border);border-left:4px solid ${areaMeta.color};border-radius:10px;padding:15px;`
+          : `background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:15px;`;
+
+        return `
+          <div class="team-member-card"
+               style="${cardStyle}"
+               draggable="${isAdmin() ? 'true' : 'false'}"
+               ondragstart="onTeamMemberDragStart(event, '${member.id}', '${contextZoneType}', '${contextZoneId}')"
+               ondragend="onTeamMemberDragEnd(event)">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px;">
+              <div style="display:flex;align-items:flex-start;gap:8px;">
+                ${isAdmin() ? `
+                  <span class="team-drag-handle" title="Arrastrá esta tarjeta hacia otra ${contextZoneType === 'area' ? 'Área' : 'Carpeta'} para mover a ${escapeHtmlAttr(member.name)}">
+                    ⠿
+                  </span>
+                ` : ""}
+                <div>
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <strong style="font-size:15.5px;">${member.name}</strong>
+                    <span class="area-pill" style="border-color:${areaMeta.color}66;color:${areaMeta.color};">${areaMeta.icon} ${areaMeta.name}</span>
+                  </div>
+                  <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">${member.role || (mRoles[0] || "Integrante del Equipo")}</div>
+                  <div style="font-size:12px;color:var(--cyan);margin-top:3px;">${member.email ? "📧 " + member.email : "⚠️ Sin correo configurado"}</div>
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                ${isAdmin() ? `
+                  <button type="button" class="btn btn-sm" onclick="toggleTeamMemberEdit('${member.id}')">✏️ Editar</button>
+                  <button type="button" class="btn btn-sm btn-danger" onclick="deleteTeamMember('${member.id}')">🗑️</button>
+                ` : ""}
+              </div>
+            </div>
+
+            <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:10px;">
+              ${mRoles.length > 0
+                ? mRoles.map(r => `<span class="badge st-aprobado" style="font-size:10.5px;">🔔 ${r}</span>`).join("")
+                : `<span style="font-size:11.5px;color:var(--text-dim);">Sin roles de alerta asignados</span>`}
+            </div>
+
+            ${memberHistory.length > 0 ? `
+              <div style="font-size:11px;color:var(--text-muted);margin-bottom:8px;padding:5px 8px;background:rgba(255,255,255,0.03);border-radius:6px;border-left:2px solid var(--cyan);">
+                🕒 Último movimiento: ${memberHistory[0]}
+              </div>
+            ` : ""}
+
+            ${isAdmin() ? `
+              <div id="tm-edit-box-${member.id}" style="display:${editingTeamMemberId === member.id ? 'block' : 'none'};background:var(--bg-panel);border:1px solid var(--border-light);border-radius:9px;padding:12px;margin-bottom:10px;">
+                <div class="form-grid" style="margin-bottom:10px;">
+                  <div class="form-group">
+                    <label>Nombre completo</label>
+                    <input type="text" id="tme-name-${member.id}" value="${escapeHtmlAttr(member.name)}" />
+                  </div>
+                  <div class="form-group">
+                    <label>Correo electrónico (Alertas)</label>
+                    <input type="email" id="tme-email-${member.id}" value="${escapeHtmlAttr(member.email || '')}" placeholder="correo@estudio.com" />
+                  </div>
+                  <div class="form-group">
+                    <label>Área del Estudio</label>
+                    <select id="tme-area-${member.id}">
+                      <option value="">Sin Área</option>
+                      ${TEAM_AREAS.map(a => `<option value="${a.id}" ${member.area === a.id ? "selected" : ""}>${a.icon} ${a.name}</option>`).join("")}
+                    </select>
+                  </div>
+                  <div class="form-group">
+                    <label>Carpeta / Célula</label>
+                    <select id="tme-folder-${member.id}">
+                      <option value="">Sin carpeta</option>
+                      ${(state.teamFolders || []).map(f => `<option value="${f.id}" ${member.folderId === f.id ? "selected" : ""}>📁 ${f.name}</option>`).join("")}
+                    </select>
+                  </div>
+                </div>
+                <div class="form-group" style="margin-bottom:10px;">
+                  <label>Cargo / Título visible</label>
+                  <input type="text" id="tme-role-${member.id}" value="${escapeHtmlAttr(member.role || '')}" placeholder="Ej: Director de Animación / Rigger Senior" />
+                </div>
+                <div class="form-group" style="margin-bottom:10px;">
+                  <label>Roles de Alerta (puede tener varios)</label>
+                  <div class="role-chip-grid">
+                    ${ALERT_ROLES.map((roleName, rIdx) => `
+                      <label class="role-chip ${mRoles.includes(roleName) ? 'active' : ''}">
+                        <input type="checkbox" class="tme-alert-role-${member.id}" value="${escapeHtmlAttr(roleName)}" ${mRoles.includes(roleName) ? "checked" : ""} onchange="this.parentElement.classList.toggle('active', this.checked)" />
+                        <span>${roleName}</span>
+                      </label>
+                    `).join("")}
+                  </div>
+                </div>
+                <div style="display:flex;justify-content:flex-end;gap:8px;">
+                  <button type="button" class="btn btn-sm" onclick="toggleTeamMemberEdit('${member.id}')">Cancelar</button>
+                  <button type="button" class="btn btn-save btn-sm" onclick="saveTeamMemberDetails('${member.id}')">💾 Guardar Persona</button>
+                </div>
+              </div>
+
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                <select onchange="moveMemberToArea('${member.id}', this.value)" style="flex:1;min-width:150px;font-size:12px;">
+                  <option value="">Área: Sin asignar</option>
+                  ${TEAM_AREAS.map(a => `<option value="${a.id}" ${member.area === a.id ? "selected" : ""}>${a.icon} ${a.name}</option>`).join("")}
+                </select>
+                <select onchange="moveMemberToFolder('${member.id}', this.value)" style="flex:1;min-width:150px;font-size:12px;">
+                  <option value="">Carpeta: Sin asignar</option>
+                  ${(state.teamFolders || []).map(f => `<option value="${f.id}" ${member.folderId === f.id ? "selected" : ""}>📁 ${f.name}</option>`).join("")}
+                </select>
+              </div>
+            ` : ""}
+
+            <div style="font-size:12px;color:var(--text-muted);border-top:1px solid var(--border);padding-top:8px;">
+              Rigs asignados: <strong>${state.rigs.filter(r => r.assigneeId === member.id).length}</strong>
+            </div>
+          </div>
+        `;
+      };
+
+      el.innerHTML = `
+        ${isAdmin() ? `
+          <div class="grid-2">
+            <div class="panel">
+              <div class="panel-header"><div class="panel-title">📁 Crear Carpeta de Equipo / Célula</div></div>
+              <form onsubmit="createTeamFolder(event)" style="display:flex;gap:10px;flex-wrap:wrap;">
+                <input type="text" id="tf-name" required placeholder="Ej: Célula Episodio 02 / Freelancers" style="flex:1;" />
+                <input type="color" id="tf-color" value="#10b981" style="width:42px;height:38px;padding:2px;" />
+                <button type="submit" class="btn btn-primary">+ Crear Carpeta</button>
+              </form>
+            </div>
+            <div class="panel">
+              <div class="panel-header"><div class="panel-title">👤 Agregar Integrante al Equipo (Áreas y Roles)</div></div>
+              <form onsubmit="addTeamMember(event)">
+                <div class="form-grid" style="margin-bottom:10px;">
+                  <input type="text" id="tm-name" required placeholder="Nombre completo *" />
+                  <input type="email" id="tm-email" placeholder="Correo electrónico (alertas Gmail)" />
+                  <select id="tm-area">
+                    <option value="">Seleccionar Área...</option>
+                    ${TEAM_AREAS.map(a => `<option value="${a.id}">${a.icon} ${a.name}</option>`).join("")}
+                  </select>
+                  <select id="tm-folder">
+                    <option value="">Carpeta (opcional)...</option>
+                    ${(state.teamFolders || []).map(f => `<option value="${f.id}">📁 ${f.name}</option>`).join("")}
+                  </select>
+                </div>
+                <div class="form-group" style="margin-bottom:10px;">
+                  <label>Cargo / Especialidad (opcional — si se deja vacío usa el primer rol marcado)</label>
+                  <input type="text" id="tm-role" placeholder="Ej: Director de Animación / Rigger Senior / Supervisor de Layout" />
+                </div>
+                <div class="form-group" style="margin-bottom:10px;">
+                  <label>Roles de Alerta y Producción (seleccioná uno o varios):</label>
+                  <div class="role-chip-grid">
+                    ${ALERT_ROLES.map(roleName => `
+                      <label class="role-chip">
+                        <input type="checkbox" class="tm-new-alert-role" value="${escapeHtmlAttr(roleName)}" onchange="this.parentElement.classList.toggle('active', this.checked)" />
+                        <span>${roleName}</span>
+                      </label>
+                    `).join("")}
+                  </div>
+                </div>
+                <div style="display:flex;justify-content:flex-end;">
+                  <button type="submit" class="btn btn-save">+ Guardar Integrante</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        ` : ""}
+
+        <div class="team-view-tabs">
+          <button type="button" class="btn btn-sm ${teamGroupMode === 'folder' ? 'btn-primary' : ''}" onclick="teamGroupMode='folder';renderCurrentRoute()">📁 Ver por Carpetas (${(state.teamFolders || []).length})</button>
+          <button type="button" class="btn btn-sm ${teamGroupMode === 'area' ? 'btn-primary' : ''}" onclick="teamGroupMode='area';renderCurrentRoute()">🏢 Ver por Áreas (Layout · Rigging · Animación)</button>
+          ${isAdmin() ? `<span style="font-size:12px;color:var(--cyan);margin-left:auto;">💡 Tip: Arrastrá cualquier tarjeta con <strong>⠿</strong> y soltala sobre otra ${teamGroupMode === 'area' ? 'Área' : 'Carpeta'} para moverla al instante.</span>` : ""}
+        </div>
+
+        ${teamGroupMode === "area"
+          ? areaGroups.map(area => {
+              const members = state.team.filter(m => (m.area || "") === area.id);
+              return `
+                <div class="folder-block team-drop-zone"
+                     style="border-left:4px solid ${area.color};"
+                     ondragover="onTeamZoneDragOver(event)"
+                     ondragleave="onTeamZoneDragLeave(event)"
+                     ondrop="onTeamZoneDrop(event, 'area', '${area.id}')">
+                  <div class="folder-header">
+                    <div style="display:flex;align-items:center;gap:10px;">
+                      <span style="font-size:18px;">${area.icon}</span>
+                      <strong style="font-size:15px;">${area.name}</strong>
+                      <span class="nav-badge">${members.length} integrantes</span>
+                    </div>
+                  </div>
+                  <div class="folder-body">
+                    ${members.length === 0
+                      ? `<div style="color:var(--text-dim);font-size:12.5px;padding:10px;border:1px dashed var(--border);border-radius:8px;text-align:center;">Sin integrantes en esta área todavía. Arrastrá una tarjeta aquí o asignala desde el selector.</div>`
+                      : `<div class="grid-2">${members.map(m => renderMemberCard(m, "area", area.id)).join("")}</div>`}
+                  </div>
+                </div>
+              `;
+            }).join("")
+          : folderGroups.map(folder => {
+              const members = state.team.filter(m => (m.folderId || "") === folder.id);
+              return `
+                <div class="folder-block team-drop-zone"
+                     style="border-left:4px solid ${folder.color};"
+                     ondragover="onTeamZoneDragOver(event)"
+                     ondragleave="onTeamZoneDragLeave(event)"
+                     ondrop="onTeamZoneDrop(event, 'folder', '${folder.id}')">
+                  <div class="folder-header">
+                    <div style="display:flex;align-items:center;gap:10px;">
+                      <span style="font-size:18px;">📁</span>
+                      <strong style="font-size:15px;">${folder.name}</strong>
+                      <span class="nav-badge">${members.length} integrantes</span>
+                    </div>
+                    ${isAdmin() && !folder.isVirtual ? `
+                      <button class="btn btn-sm btn-danger" onclick="deleteTeamFolder('${folder.id}')">🗑️ Eliminar Carpeta</button>
+                    ` : ""}
+                  </div>
+                  <div class="folder-body">
+                    ${members.length === 0
+                      ? `<div style="color:var(--text-dim);font-size:12.5px;padding:10px;border:1px dashed var(--border);border-radius:8px;text-align:center;">Carpeta vacía. Arrastrá una tarjeta aquí o asigná integrantes desde el selector.</div>`
+                      : `<div class="grid-2">${members.map(m => renderMemberCard(m, "folder", folder.id)).join("")}</div>`}
+                  </div>
+                </div>
+              `;
+            }).join("")}
+      `;
     }
 
-    function onTeamMemberDragStart(e, memberId) {
+    let editingTeamMemberId = null;
+
+    function toggleTeamMemberEdit(memberId) {
+      editingTeamMemberId = (editingTeamMemberId === memberId) ? null : memberId;
+      renderCurrentRoute();
+    }
+
+    function saveTeamMemberDetails(memberId) {
       if (!isAdmin()) return;
-      draggedTeamMemberId = memberId;
+      const m = state.team.find(x => x.id === memberId);
+      if (!m) return;
+      const nameVal = (document.getElementById(`tme-name-${memberId}`)?.value || "").trim();
+      const emailVal = (document.getElementById(`tme-email-${memberId}`)?.value || "").trim();
+      const areaVal = document.getElementById(`tme-area-${memberId}`)?.value || "";
+      const folderVal = document.getElementById(`tme-folder-${memberId}`)?.value || "";
+      const roleVal = (document.getElementById(`tme-role-${memberId}`)?.value || "").trim();
+      const selectedRoles = Array.from(document.querySelectorAll(`.tme-alert-role-${memberId}:checked`)).map(cb => cb.value);
+
+      if (nameVal) m.name = nameVal;
+      m.email = emailVal;
+      m.area = areaVal;
+      m.folderId = folderVal;
+      m.alertRoles = selectedRoles;
+      m.role = roleVal || selectedRoles[0] || m.role || "Integrante del Equipo";
+      editingTeamMemberId = null;
+      commitSave(`Datos y roles de ${m.name} guardados`);
+    }
+
+    function createTeamFolder(e) {
+      e.preventDefault();
+      if (!isAdmin()) return;
+      const name = document.getElementById("tf-name").value.trim();
+      const color = document.getElementById("tf-color").value;
+      state.teamFolders.push({ id: "tf-" + Date.now(), name, color });
+      commitSave(`Carpeta de equipo "${name}" creada`);
+    }
+
+    function deleteTeamFolder(folderId) {
+      if (!isAdmin()) return;
+      state.teamFolders = state.teamFolders.filter(f => f.id !== folderId);
+      state.team.forEach(m => { if (m.folderId === folderId) m.folderId = ""; });
+      commitSave("Carpeta de equipo eliminada");
+    }
+
+    function moveMemberToFolder(memberId, folderId) {
+      if (!isAdmin()) return;
+      const m = state.team.find(t => t.id === memberId);
+      if (!m || (m.folderId || "") === (folderId || "")) return;
+      const prevFolder = (state.teamFolders || []).find(f => f.id === m.folderId)?.name || "Sin carpeta";
+      const nextFolder = (state.teamFolders || []).find(f => f.id === folderId)?.name || "Sin carpeta";
+      m.folderId = folderId;
+      m.moveHistory = asArray(m.moveHistory);
+      m.moveHistory.unshift(`${new Date().toLocaleString()} — Carpeta: ${prevFolder} → ${nextFolder}`);
+      commitSave(`${m.name} movido a carpeta "${nextFolder}"`);
+    }
+
+    function moveMemberToArea(memberId, areaId) {
+      if (!isAdmin()) return;
+      const m = state.team.find(t => t.id === memberId);
+      if (!m || (m.area || "") === (areaId || "")) return;
+      const prevArea = getTeamAreaMeta(m.area).name;
+      const nextArea = getTeamAreaMeta(areaId).name;
+      m.area = areaId;
+      m.moveHistory = asArray(m.moveHistory);
+      m.moveHistory.unshift(`${new Date().toLocaleString()} — Área: ${prevArea} → ${nextArea}`);
+      commitSave(`${m.name} movido a ${nextArea}`);
+    }
+
+    let draggedTeamMemberState = null;
+
+    function onTeamMemberDragStart(e, memberId, sourceType, sourceId) {
+      if (!isAdmin()) return;
+      draggedTeamMemberState = { memberId, sourceType, sourceId };
       if (e.dataTransfer) {
         e.dataTransfer.effectAllowed = "move";
-        e.dataTransfer.setData("text/plain", "TEAM_MEMBER:" + memberId);
+        try { e.dataTransfer.setData("text/plain", memberId); } catch (_) {}
       }
       if (e.currentTarget) {
         e.currentTarget.classList.add("dragging-member");
@@ -4903,23 +5489,22 @@
     }
 
     function onTeamMemberDragEnd(e) {
-      draggedTeamMemberId = null;
-      document.querySelectorAll(".team-member-card.dragging-member").forEach(el => el.classList.remove("dragging-member"));
-      document.querySelectorAll(".team-drop-zone.drag-over-zone").forEach(el => el.classList.remove("drag-over-zone"));
+      if (e.currentTarget) {
+        e.currentTarget.classList.remove("dragging-member");
+      }
+      document.querySelectorAll(".team-drop-zone.drag-over-zone").forEach(z => z.classList.remove("drag-over-zone"));
+      draggedTeamMemberState = null;
     }
 
     function onTeamZoneDragOver(e) {
-      if (!isAdmin()) return;
-      let raw = "";
-      try { raw = (e.dataTransfer && e.dataTransfer.getData("text/plain")) || ""; } catch (err) {}
-      if (!draggedTeamMemberId && !raw.startsWith("TEAM_MEMBER:")) return;
+      if (!isAdmin() || !draggedTeamMemberState) return;
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
       e.currentTarget.classList.add("drag-over-zone");
     }
 
     function onTeamZoneDragLeave(e) {
-      if (e.currentTarget && !e.currentTarget.contains(e.relatedTarget)) {
+      if (!e.currentTarget.contains(e.relatedTarget)) {
         e.currentTarget.classList.remove("drag-over-zone");
       }
     }
@@ -4927,539 +5512,239 @@
     function onTeamZoneDrop(e, targetType, targetId) {
       e.preventDefault();
       e.currentTarget.classList.remove("drag-over-zone");
-      if (!isAdmin()) return;
-
-      let memberId = draggedTeamMemberId;
-      if (!memberId && e.dataTransfer) {
-        const raw = e.dataTransfer.getData("text/plain") || "";
-        if (raw.startsWith("TEAM_MEMBER:")) memberId = raw.replace("TEAM_MEMBER:", "");
-      }
-      draggedTeamMemberId = null;
-      document.querySelectorAll(".team-member-card.dragging-member").forEach(el => el.classList.remove("dragging-member"));
-      document.querySelectorAll(".team-drop-zone.drag-over-zone").forEach(el => el.classList.remove("drag-over-zone"));
-
-      if (!memberId) return;
-      const member = (state.team || []).find(m => m.id === memberId);
-      if (!member) return;
-
-      if (targetType === "folder") {
-        const nextFolder = targetId || "";
-        if ((member.folderId || "") === nextFolder) return;
-        member.folderId = nextFolder;
-        if (!Array.isArray(member.moveHistory)) member.moveHistory = [];
-        member.moveHistory.unshift({ date: new Date().toLocaleString(), to: "Carpeta: " + getTeamFolderName(nextFolder) });
-        markDirty();
-        commitSave(`"${member.name}" movido a carpeta "${getTeamFolderName(nextFolder)}"`);
-      } else if (targetType === "area") {
-        const nextArea = targetId || "";
-        if ((member.area || "") === nextArea) return;
-        member.area = nextArea;
-        const areaMeta = getTeamAreaMeta(nextArea);
-        if (!Array.isArray(member.moveHistory)) member.moveHistory = [];
-        member.moveHistory.unshift({ date: new Date().toLocaleString(), to: "Área: " + areaMeta.name });
-        markDirty();
-        commitSave(`"${member.name}" movido a ${areaMeta.name}`);
-      }
-    }
-
-    function renderTeamMemberCard(member) {
-      const allAssigned = state.rigs.filter(r => r.assigneeId === member.id);
-      const active = allAssigned.filter(r => r.status !== "aprobado");
-      const done = allAssigned.filter(r => r.status === "aprobado");
-      const pendingDays = active.reduce((a, r) => a + calcRigMetrics(r).totalEstDays, 0);
-      const areaMeta = getTeamAreaMeta(member.area);
-      const memberAlertRoles = asArray(member.alertRoles);
-      const moveCount = Array.isArray(member.moveHistory) ? member.moveHistory.length : 0;
-
-      return `
-        <div class="team-member-card"
-             draggable="${isAdmin() ? 'true' : 'false'}"
-             ondragstart="onTeamMemberDragStart(event, '${member.id}')"
-             ondragend="onTeamMemberDragEnd(event)"
-             style="background:var(--bg-panel);border:1px solid var(--border);border-radius:10px;padding:15px;transition:transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;">
-          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
-            <div>
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                ${isAdmin() ? `<span class="team-drag-handle" title="Arrastrá esta tarjeta a cualquier carpeta o área las veces que necesites">⋮⋮ Arrastrar</span>` : ""}
-                <div style="font-size:16px;font-weight:800;">${member.name}</div>
-                <span class="area-pill" style="border-color:${areaMeta.color};color:#fff;">${areaMeta.icon} ${areaMeta.name}</span>
-                <span class="area-pill" style="border-color:rgba(6,182,212,0.45);color:var(--cyan);">📁 ${getTeamFolderName(member.folderId)}</span>
-              </div>
-              <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">${member.role || (memberAlertRoles.length ? memberAlertRoles.join(" · ") : "Sin rol descriptivo")}${moveCount > 0 ? ` · <span style="color:var(--cyan);">Movido ${moveCount} vez${moveCount === 1 ? "" : "es"}</span>` : ""}</div>
-            </div>
-            <div style="display:flex;gap:6px;align-items:center;">
-              <span class="badge st-aprobado">Activo</span>
-              ${isAdmin() ? `<button class="btn btn-sm btn-danger" onclick="deleteTeamMember('${member.id}')">🗑️ Eliminar</button>` : ""}
-            </div>
-          </div>
-
-          ${isAdmin() ? `
-            <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;font-size:12px;">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span style="color:var(--text-muted);">🏢 Área:</span>
-                <select onchange="updateMemberArea('${member.id}', this.value)" style="padding:4px 8px;font-size:12px;">
-                  <option value="">Sin Área</option>
-                  ${TEAM_AREAS.map(a => `<option value="${a.id}" ${member.area===a.id?"selected":""}>${a.icon} ${a.name}</option>`).join("")}
-                </select>
-                <span style="color:var(--text-muted);margin-left:4px;">📁 Carpeta:</span>
-                <select onchange="moveMemberToFolder('${member.id}', this.value)" style="padding:4px 8px;font-size:12px;">
-                  <option value="">Equipo General</option>
-                  ${(state.teamFolders || []).map(tf => `<option value="${tf.id}" ${member.folderId===tf.id?"selected":""}>📁 ${tf.name}</option>`).join("")}
-                </select>
-              </div>
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span style="color:var(--text-muted);">📧 Mail:</span>
-                <input type="email" value="${escapeHtmlAttr(member.email || '')}" placeholder="correo@gmail.com" onchange="updateMemberEmail('${member.id}', this.value)" style="padding:5px 9px;font-size:12px;flex:1;min-width:190px;" />
-              </div>
-              <div style="margin-top:2px;">
-                <div style="color:var(--text-muted);font-size:11.5px;margin-bottom:4px;">🎭 Roles para Alertas (asignación manual):</div>
-                <div class="role-chip-grid">
-                  ${ALERT_ROLES.map((roleName, rIdx) => {
-                    const hasRole = memberAlertRoles.includes(roleName);
-                    return `
-                      <label class="role-chip ${hasRole ? 'active' : ''}">
-                        <input type="checkbox" ${hasRole ? "checked" : ""} onchange="toggleMemberAlertRole('${member.id}', ${rIdx}, this.checked)" />
-                        <span>${roleName}</span>
-                      </label>
-                    `;
-                  }).join("")}
-                </div>
-              </div>
-            </div>
-          ` : `
-            ${member.email ? `<div style="margin-top:6px;font-size:11.5px;color:var(--cyan);">📧 ${member.email}</div>` : ""}
-            ${memberAlertRoles.length ? `<div class="role-chip-grid" style="margin-top:8px;">${memberAlertRoles.map(r => `<span class="role-chip active" style="cursor:default;">🎭 ${r}</span>`).join("")}</div>` : ""}
-          `}
-
-          <div style="display:flex;gap:16px;margin:11px 0;font-size:12.5px;">
-            <span>Asignados: <strong>${allAssigned.length}</strong></span>
-            <span>Pendientes: <strong>${active.length}</strong> (${pendingDays.toFixed(1)}d)</span>
-            <span>Terminados: <strong style="color:var(--green)">${done.length}</strong></span>
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            ${active.map(r => `<a href="#/rig/${r.id}" class="badge ${complexityClass(r.complexity)}" style="text-decoration:none;">${r.name} (${calcRigMetrics(r).totalEstDays}d)</a>`).join("") || `<span style="font-size:12px;color:var(--text-dim);">Sin rigs activos</span>`}
-          </div>
-        </div>
-      `;
-    }
-
-    function renderTeam(el) {
-      const areasToRender = [
-        ...TEAM_AREAS.map(a => ({ id: a.id, name: a.name, color: a.color, icon: a.icon, zoneType: "area", isVirtual: false })),
-        { id: "", name: "Sin Área Asignada", color: "#64748b", icon: "👥", zoneType: "area", isVirtual: true }
-      ];
-      const foldersToRender = [
-        ...(state.teamFolders || []).map(f => ({ ...f, icon: "📁", zoneType: "folder", isVirtual: false })),
-        { id: "", name: "Equipo General (Sin carpeta)", color: "#64748b", icon: "📁", zoneType: "folder", isVirtual: true }
-      ];
-      const groupsToRender = teamGroupMode === "area" ? areasToRender : foldersToRender;
-
-      el.innerHTML = `
-        ${isAdmin() ? `
-          <div class="panel" style="margin-bottom:14px;">
-            <div class="panel-title" style="margin-bottom:10px;">👤 Agregar Nuevo Miembro al Equipo</div>
-            <form onsubmit="addTeamMember(event)">
-              <div class="form-grid">
-                <div class="form-group">
-                  <label>Nombre completo *</label>
-                  <input type="text" id="tm-new-name" placeholder="Ej: Ana García..." required />
-                </div>
-                <div class="form-group">
-                  <label>Mail (para alertas automáticas)</label>
-                  <input type="email" id="tm-new-email" placeholder="correo@gmail.com" />
-                </div>
-                <div class="form-group">
-                  <label>Área *</label>
-                  <select id="tm-new-area" required>
-                    ${TEAM_AREAS.map(a => `<option value="${a.id}">${a.icon} ${a.name}</option>`).join("")}
-                    <option value="">Sin Área</option>
-                  </select>
-                </div>
-                <div class="form-group">
-                  <label>Carpeta / Célula (opcional)</label>
-                  <select id="tm-new-folder">
-                    <option value="">Equipo General</option>
-                    ${(state.teamFolders || []).map(f => `<option value="${f.id}">📁 ${f.name}</option>`).join("")}
-                  </select>
-                </div>
-                <div class="form-group">
-                  <label>Rol / Puesto descriptivo (opcional)</label>
-                  <input type="text" id="tm-new-role" placeholder="Ej: Senior Rigger / Animador 2D..." />
-                </div>
-                <div class="form-group">
-                  <label>Capacidad (jornadas)</label>
-                  <input type="number" id="tm-new-cap" value="20" min="5" max="20000" />
-                </div>
-              </div>
-              <div style="margin-top:12px;">
-                <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:6px;font-weight:700;">🎭 Asignar Roles de Alerta (manual):</label>
-                <div class="role-chip-grid">
-                  ${ALERT_ROLES.map((roleName, idx) => `
-                    <label class="role-chip">
-                      <input type="checkbox" class="tm-new-alert-role" value="${escapeHtmlAttr(roleName)}" onchange="this.parentElement.classList.toggle('active', this.checked)" />
-                      <span>${roleName}</span>
-                    </label>
-                  `).join("")}
-                </div>
-              </div>
-              <div style="display:flex;justify-content:flex-end;margin-top:12px;">
-                <button type="submit" class="btn btn-primary">+ Agregar Miembro al Equipo</button>
-              </div>
-            </form>
-          </div>
-          <div class="panel" style="margin-bottom:14px;">
-            <div class="panel-title" style="margin-bottom:10px;">📁 Crear Carpeta / Célula de Equipo</div>
-            <form onsubmit="createTeamFolder(event)" style="display:flex;gap:8px;flex-wrap:wrap;">
-              <input type="text" id="new-tf-name" placeholder="Ej: Equipo Personajes Episodio 2..." required style="flex:1;" />
-              <input type="color" id="new-tf-color" value="#10b981" style="width:40px;height:36px;padding:2px;" />
-              <button type="submit" class="btn btn-primary">+ Crear Carpeta Equipo</button>
-            </form>
-          </div>
-        ` : ""}
-
-        <div class="team-view-tabs" style="justify-content:space-between;">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span style="font-size:12.5px;color:var(--text-muted);font-weight:700;">Ver y soltar en:</span>
-            <button type="button" class="btn btn-sm ${teamGroupMode==='folder' ? 'btn-primary' : ''}" onclick="setTeamGroupMode('folder')">📁 Carpetas / Células</button>
-            <button type="button" class="btn btn-sm ${teamGroupMode==='area' ? 'btn-primary' : ''}" onclick="setTeamGroupMode('area')">🏢 Áreas (Layout · Rigging · Animación)</button>
-          </div>
-          ${isAdmin() ? `<span style="font-size:12px;color:var(--cyan);">💡 Arrastrá a cualquier persona a otra carpeta o área las veces que necesites</span>` : ""}
-        </div>
-
-        ${groupsToRender.map(group => {
-          const members = group.zoneType === "area"
-            ? state.team.filter(m => (m.area || "") === group.id)
-            : state.team.filter(m => (m.folderId || "") === group.id);
-          if (group.isVirtual && members.length === 0) return "";
-          const zoneAttrId = escapeHtmlAttr(group.id || "");
-          return `
-            <div class="folder-block team-drop-zone"
-                 data-zone-type="${group.zoneType}"
-                 data-zone-id="${zoneAttrId}"
-                 ondragover="onTeamZoneDragOver(event)"
-                 ondragleave="onTeamZoneDragLeave(event)"
-                 ondrop="onTeamZoneDrop(event, '${group.zoneType}', '${zoneAttrId}')"
-                 style="border-left:4px solid ${group.color || '#1886F0'};transition:border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;">
-              <div class="folder-header">
-                <div style="display:flex;align-items:center;gap:10px;">
-                  <span style="font-size:18px;">${group.icon || '📁'}</span>
-                  <strong style="font-size:15.5px;">${group.name}</strong>
-                  <span class="nav-badge">${members.length} integrante${members.length === 1 ? '' : 's'}</span>
-                </div>
-                ${isAdmin() && group.zoneType === "folder" && !group.isVirtual ? `
-                  <div style="display:flex;gap:6px;">
-                    <button class="btn btn-sm" onclick="renameTeamFolder('${group.id}')">✏️ Renombrar</button>
-                    <button class="btn btn-sm btn-danger" onclick="deleteTeamFolder('${group.id}')">🗑️ Eliminar Carpeta</button>
-                  </div>
-                ` : ""}
-              </div>
-              <div class="folder-body" style="min-height:84px;">
-                ${members.length > 0
-                  ? `<div class="grid-2">${members.map(member => renderTeamMemberCard(member)).join("")}</div>`
-                  : `<div style="font-size:12.5px;color:var(--text-dim);padding:14px 10px;border:1px dashed var(--border-light);border-radius:8px;text-align:center;">
-                      Soltá aquí a cualquier persona para moverla a <strong>${group.name}</strong>
-                    </div>`}
-              </div>
-            </div>
-          `;
-        }).join("")}
-      `;
-    }
-
-    function setTeamGroupMode(mode) {
-      teamGroupMode = mode === "area" ? "area" : "folder";
-      renderCurrentRoute();
-    }
-    function createTeamFolder(e) { e.preventDefault(); if (!isAdmin()) return; state.teamFolders.push({ id: "tf-" + Date.now(), name: document.getElementById("new-tf-name").value.trim(), color: document.getElementById("new-tf-color").value }); commitSave("Carpeta de equipo creada"); }
-    function renameTeamFolder(id) { if (!isAdmin()) return; const f = state.teamFolders.find(x => x.id === id); const n = prompt("Nuevo nombre:", f?.name); if (f && n?.trim()) { f.name = n.trim(); commitSave("Carpeta renombrada"); } }
-    function deleteTeamFolder(id) { if (!isAdmin()) return; const f = state.teamFolders.find(x => x.id === id); if (f && confirm(`¿Eliminar carpeta "${f.name}"?`)) { state.teamFolders = state.teamFolders.filter(x => x.id !== id); state.team.forEach(m => { if (m.folderId === id) m.folderId = ""; }); commitSave("Carpeta eliminada"); } }
-    function moveMemberToFolder(id, fid) {
-      if (!isAdmin()) return;
-      const m = state.team.find(x => x.id === id);
-      if (m) {
-        m.folderId = fid || "";
-        if (!Array.isArray(m.moveHistory)) m.moveHistory = [];
-        m.moveHistory.unshift({ date: new Date().toLocaleString(), to: "Carpeta: " + getTeamFolderName(m.folderId) });
-        markDirty();
-        commitSave(`"${m.name}" movido a "${getTeamFolderName(m.folderId)}"`);
+      if (!isAdmin() || !draggedTeamMemberState) return;
+      const { memberId } = draggedTeamMemberState;
+      draggedTeamMemberState = null;
+      if (targetType === "area") {
+        moveMemberToArea(memberId, targetId);
+      } else {
+        moveMemberToFolder(memberId, targetId);
       }
     }
 
     function addTeamMember(e) {
       e.preventDefault();
       if (!isAdmin()) return;
-      const nameInput = document.getElementById("tm-new-name");
-      const emailInput = document.getElementById("tm-new-email");
-      const areaInput = document.getElementById("tm-new-area");
-      const folderInput = document.getElementById("tm-new-folder");
-      const roleInput = document.getElementById("tm-new-role");
-      const capInput = document.getElementById("tm-new-cap");
-      const name = (nameInput ? nameInput.value : "").trim();
-      if (!name) return;
-      const email = (emailInput ? emailInput.value : "").trim();
-      const area = areaInput ? areaInput.value : "";
-      const folderId = folderInput ? folderInput.value : "";
-      const role = (roleInput ? roleInput.value : "").trim();
-      const capacityDays = Number(capInput ? capInput.value : 20) || 20;
-      const alertRoles = Array.from(document.querySelectorAll(".tm-new-alert-role:checked")).map(cb => cb.value);
+      const name = document.getElementById("tm-name").value.trim();
+      const email = (document.getElementById("tm-email")?.value || "").trim();
+      const area = document.getElementById("tm-area")?.value || "";
+      const roleInput = document.getElementById("tm-role").value.trim();
+      const folderId = document.getElementById("tm-folder").value;
+      const selectedRoles = Array.from(document.querySelectorAll(".tm-new-alert-role:checked")).map(cb => cb.value);
+
       state.team.push({
         id: "tm-" + Date.now(),
         name,
         email,
         area,
-        alertRoles,
-        role: role || (alertRoles.length ? alertRoles.join(" · ") : "Miembro del Equipo"),
+        alertRoles: selectedRoles,
+        role: roleInput || selectedRoles[0] || "Integrante del Equipo",
         folderId,
-        capacityDays,
-        moveHistory: []
+        capacityDays: 20000
       });
       commitSave(`${name} agregado al equipo`);
     }
 
-    function updateMemberArea(id, area) {
+    function updateMemberEmail(memberId, emailVal) {
       if (!isAdmin()) return;
-      const m = state.team.find(x => x.id === id);
+      const m = state.team.find(t => t.id === memberId);
       if (m) {
-        m.area = area;
-        const areaMeta = getTeamAreaMeta(area);
-        if (!Array.isArray(m.moveHistory)) m.moveHistory = [];
-        m.moveHistory.unshift({ date: new Date().toLocaleString(), to: "Área: " + areaMeta.name });
+        m.email = String(emailVal || "").trim();
         markDirty();
-        commitSave(`Área de ${m.name} actualizada a ${areaMeta.name}`);
       }
     }
 
-    function updateMemberEmail(id, email) {
+    function sendGmailAssignmentAlert(rig, eventLabel = "Nueva tarea asignada") {
       if (!isAdmin()) return;
-      const m = state.team.find(x => x.id === id);
-      if (m) {
-        m.email = String(email || "").trim();
-        markDirty();
-        commitSave(`Correo de ${m.name} guardado`);
-      }
-    }
+      if (state.gmailAlertsEnabled === false) return;
+      const webhookUrl = (state.gmailWebhookUrl || "").trim();
+      if (!webhookUrl) return;
+      const member = (state.team || []).find(t => t.id === rig.assigneeId);
+      if (!member || !member.email || !member.email.includes("@")) return;
 
-    function toggleMemberAlertRole(id, roleIdx, checked) {
-      if (!isAdmin()) return;
-      const m = state.team.find(x => x.id === id);
-      const roleName = ALERT_ROLES[roleIdx];
-      if (!m || !roleName) return;
-      m.alertRoles = asArray(m.alertRoles);
-      if (checked) {
-        if (!m.alertRoles.includes(roleName)) m.alertRoles.push(roleName);
-      } else {
-        m.alertRoles = m.alertRoles.filter(r => r !== roleName);
-      }
-      if (!m.role || ALERT_ROLES.includes(m.role) || m.role.includes(" · ")) {
-        m.role = m.alertRoles.length ? m.alertRoles.join(" · ") : "Miembro del Equipo";
-      }
-      commitSave(`Rol "${roleName}" ${checked ? "asignado a" : "quitado de"} ${m.name}`);
-    }
-
-    function deleteTeamMember(id) {
-      if (!isAdmin()) return;
-      const m = state.team.find(x => x.id === id);
-      if (!m) return;
-      if (confirm(`¿Eliminar a "${m.name}" del equipo? Sus rigs asignados quedarán sin asignar.`)) {
-        state.team = state.team.filter(x => x.id !== id);
-        state.rigs.forEach(r => { if (r.assigneeId === id) r.assigneeId = ""; });
-        commitSave(`"${m.name}" eliminado del equipo`);
-      }
-    }
-
-    function getMemberEmailById(memberId) {
-      if (!memberId) return "";
-      const m = (state.team || []).find(t => t.id === memberId);
-      return (m && m.email) ? String(m.email).trim() : "";
-    }
-
-    async function sendGmailAlertPayload(payload) {
-      if (state.gmailAlertsEnabled === false) return false;
-      const webhookUrl = String(state.gmailWebhookUrl || "").trim();
-      const toList = Array.isArray(payload.to) ? payload.to.filter(Boolean) : (payload.to ? [payload.to] : []);
-      if (!toList.length) return false;
-      const cc = String(state.gmailCcEmail || "").trim();
-      const body = {
-        to: toList.join(", "),
-        toList,
-        cc,
-        subject: payload.subject,
-        bodyText: payload.bodyText,
-        eventType: payload.eventType,
-        rigId: payload.rigId || "",
-        rigName: payload.rigName || "",
-        sentAt: new Date().toISOString()
+      const m = calcRigMetrics(rig);
+      const rigUrl = buildDirectRigLink(rig.id, "colaborador");
+      const payload = {
+        to: member.email,
+        cc: (state.gmailCcEmail || "").trim(),
+        memberName: member.name,
+        eventLabel,
+        rigName: rig.name,
+        rigCategory: rig.category,
+        rigComplexity: rig.complexity,
+        startDate: rig.startDate,
+        endDate: m.endDate,
+        totalDays: m.totalEstDays,
+        notes: rig.notes || "",
+        rigUrl
       };
 
-      if (webhookUrl) {
-        try {
-          await fetch(webhookUrl, {
-            method: "POST",
-            mode: "no-cors",
-            headers: { "Content-Type": "text/plain;charset=utf-8" },
-            body: JSON.stringify(body)
-          });
-          showToast(`📧 Alerta enviada a ${toList.join(", ")}`);
-          return true;
-        } catch (err) {
-          console.warn("Error enviando alerta via webhook:", err);
-        }
-      }
-
-      const mailtoUrl = `mailto:${encodeURIComponent(toList.join(","))}?${cc ? `cc=${encodeURIComponent(cc)}&` : ""}subject=${encodeURIComponent(payload.subject)}&body=${encodeURIComponent(payload.bodyText)}`;
-      window.open(mailtoUrl, "_blank", "noopener,noreferrer");
-      showToast(`📧 Borrador de Gmail abierto para ${toList.join(", ")}`);
-      return true;
-    }
-
-    function sendGmailAssignmentAlert(rig, actionLabel = "Nueva tarea asignada") {
-      if (!rig || !rig.assigneeId) return;
-      const email = getMemberEmailById(rig.assigneeId);
-      if (!email) return;
-      const m = calcRigMetrics(rig);
-      const assigneeName = getAssigneeName(rig.assigneeId);
-      sendGmailAlertPayload({
-        eventType: "assignment",
-        rigId: rig.id,
-        rigName: rig.name,
-        to: [email],
-        subject: `[RIG MOHO] ${actionLabel}: ${rig.name}`,
-        bodyText: `Hola ${assigneeName},\n\nSe te asignó la tarea de rigging "${rig.name}" (${rig.category} · Complejidad: ${rig.complexity}).\n\n• Fecha de inicio: ${rig.startDate}\n• Entrega estimada: ${m.endDate} (${m.totalEstDays} jornadas)\n• Estado actual: ${rig.status}\n• Observaciones: ${rig.notes || "Sin observaciones"}\n\nWorkspace: ${window.location.href}`
+      fetch(webhookUrl, {
+        method: "POST",
+        mode: "no-cors",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(payload)
+      }).then(() => {
+        showToast(`📧 Notificación enviada por Gmail a ${member.name} (${member.email})`);
+      }).catch(err => {
+        console.warn("No se pudo enviar alerta Gmail:", err);
       });
     }
 
-    function sendGmailRigApprovedAlert(rig, isManual = false) {
-      if (!rig) return;
+    function sendGmailRigApprovedAlert(rig, isManualTrigger = false) {
+      if (!isAdmin() || !rig) return;
       const cfg = ensureRigApprovalAlerts(rig);
-      if (!isManual && cfg.enabled === false) return;
+      if (!cfg.enabled && !isManualTrigger) return;
 
       const recipients = getRigApprovalRecipients(rig);
-      const emails = recipients.map(r => r.email);
-      if (!emails.length) {
-        if (isManual) {
-          alert("⚠️ Este rig no tiene destinatarios con correo configurados en la pestaña '6. 🔔 Alertas de Aprobación' (ni roles/personas con mail cargado en Equipo).");
+      if (recipients.length === 0) {
+        if (isManualTrigger) {
+          alert("⚠️ No hay destinatarios con correo válido configurados en esta tarea. Seleccioná al menos un rol o integrante (y verificá que tenga mail en la pestaña Equipo).");
+        } else {
+          showToast(`ℹ️ ${rig.name} aprobado (sin destinatarios de alerta configurados)`);
+        }
+        return;
+      }
+
+      const webhookUrl = (state.gmailWebhookUrl || "").trim();
+      if (!webhookUrl) {
+        if (isManualTrigger) {
+          alert("⚠️ Falta configurar la URL del Web App de Google Apps Script (Gmail) en ⚙️ Configuración Cloud.");
+        } else {
+          showToast(`⚠️ ${rig.name} aprobado, pero falta configurar el Webhook de Gmail en Configuración Cloud`);
         }
         return;
       }
 
       const m = calcRigMetrics(rig);
-      const assigneeName = getAssigneeName(rig.assigneeId);
-      const recipientSummary = recipients.map(r => `${r.name} <${r.email}> [${r.sources.join(", ")}]`).join("\n  - ");
-      const customNoteBlock = cfg.customMessage ? `\n• Nota de aprobación: ${cfg.customMessage}` : "";
+      const rigUrl = buildDirectRigLink(rig.id, "descarga");
+      const toList = recipients.map(r => r.email).join(", ");
+      const namesList = recipients.map(r => `${r.name} (${r.sources.join(", ")})`).join(" · ");
 
-      cfg.lastSentAt = new Date().toLocaleString();
-      cfg.lastRecipients = [...emails];
-      if (!rig.history) rig.history = [];
-      rig.history.unshift({
-        date: new Date().toLocaleString(),
-        action: `Alerta de aprobación enviada a ${emails.length} destinatario(s): ${emails.join(", ")}`
-      });
-      markDirty();
-
-      sendGmailAlertPayload({
-        eventType: "approved",
-        rigId: rig.id,
+      const payload = {
+        type: "rig_approved",
+        to: toList,
+        cc: (state.gmailCcEmail || "").trim(),
+        memberName: recipients.map(r => r.name).join(", "),
+        eventLabel: "✅ RIG APROBADO — Listo para Producción / Animación",
         rigName: rig.name,
-        to: emails,
-        subject: `[RIG MOHO] ✅ Rig Aprobado: ${rig.name}`,
-        bodyText: `¡Hola equipo!\n\nEl rig "${rig.name}" (${rig.category} · Complejidad: ${rig.complexity}) pasó a estado APROBADO y ya está disponible.\n\n• Responsable de rigging: ${assigneeName}\n• Avance: ${m.progress}% (${m.totalEstDays} jornadas estimadas · ${Number(rig.actualDays || 0)}d reales)\n• Fecha de entrega estimada: ${m.endDate}${customNoteBlock}\n• Destinatarios notificados:\n  - ${recipientSummary}\n\nWorkspace: ${window.location.href}`
+        rigCategory: rig.category,
+        rigComplexity: rig.complexity,
+        assigneeName: getAssigneeName(rig.assigneeId),
+        startDate: rig.startDate,
+        endDate: m.endDate,
+        totalDays: m.totalEstDays,
+        notes: [cfg.customMessage, rig.notes].filter(Boolean).join(" | "),
+        rigUrl,
+        recipientsDetail: namesList
+      };
+
+      fetch(webhookUrl, {
+        method: "POST",
+        mode: "no-cors",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(payload)
+      }).then(() => {
+        cfg.lastSentAt = new Date().toLocaleString();
+        cfg.lastRecipients = recipients.map(r => r.email);
+        rig.history = asArray(rig.history);
+        rig.history.unshift({
+          date: cfg.lastSentAt,
+          action: `🔔 Alerta de aprobación enviada por Gmail a: ${toList}`
+        });
+        commitSave(`🔔 Alerta de aprobación enviada a ${recipients.length} destinatario(s)`);
+      }).catch(err => {
+        console.warn("Error enviando alerta de aprobación por Gmail:", err);
+        alert("❌ No se pudo enviar la alerta de aprobación por Gmail: " + (err.message || err));
       });
     }
 
+    function deleteTeamMember(id) {
+      if (!isAdmin()) return;
+      state.team = state.team.filter(t => t.id !== id);
+      state.rigs.forEach(r => { if (r.assigneeId === id) r.assigneeId = ""; });
+      commitSave("Integrante eliminado");
+    }
+
     function renderReminders(el) {
-      const list = state.reminders || [];
+      const reminders = state.reminders || [];
       el.innerHTML = `
-        <div class="panel">
-          <div class="panel-header">
-            <div class="panel-title">📅 Sincronización Directa con Google Calendar</div>
-            <button class="btn btn-gcal" onclick="openGoogleCalendar({title:'[RIGGING MOHO] Revisión General de Producción', dateStr:'${todayISO(0)}', timeStr:'10:00', details:'Revisión de avances, customs y entregas de rigs en Moho.'})">
-              + Agendar Reunión en Google Calendar
-            </button>
-          </div>
-          <p style="font-size:12.5px;color:var(--text-muted);">
-            Cada recordatorio o entrega de rig cuenta con un botón <strong>📅 Google Calendar</strong> que abre tu Google Calendar con fecha, hora y detalles prellenados.
-          </p>
-        </div>
-
-        ${isAdmin() ? `
+        <div class="grid-2">
           <div class="panel">
-            <div class="panel-title" style="margin-bottom:12px;">🔔 Crear Nuevo Recordatorio</div>
-            <form onsubmit="createReminder(event)">
-              <div class="form-grid">
-                <div class="form-group"><label>Título del Recordatorio *</label><input type="text" id="rem-title" required placeholder="Ej: Revisar lip-sync de Plim Plim" /></div>
-                <div class="form-group">
-                  <label>Rig Asociado</label>
-                  <select id="rem-rig">
-                    <option value="">General / Estudio</option>
-                    ${state.rigs.map(r => `<option value="${r.id}">${r.name}</option>`).join("")}
-                  </select>
+            <div class="panel-header"><div class="panel-title">🔔 Crear Recordatorio y Agendar en Google Calendar</div></div>
+            ${isAdmin() ? `
+              <form onsubmit="addReminder(event)">
+                <div class="form-group" style="margin-bottom:10px;"><label>Título del Recordatorio *</label><input type="text" id="rem-title" required placeholder="Ej: Revisión final de Plim Plim con Layout" /></div>
+                <div class="form-grid" style="margin-bottom:10px;">
+                  <div class="form-group"><label>Fecha *</label><input type="date" id="rem-date" value="${todayISO(0)}" required /></div>
+                  <div class="form-group"><label>Hora *</label><input type="time" id="rem-time" value="11:00" required /></div>
+                  <div class="form-group">
+                    <label>Rig Vinculado</label>
+                    <select id="rem-rig">
+                      <option value="">General del estudio</option>
+                      ${state.rigs.map(r => `<option value="${r.id}">${r.name}</option>`).join("")}
+                    </select>
+                  </div>
                 </div>
-                <div class="form-group"><label>Fecha *</label><input type="date" id="rem-date" value="${todayISO(1)}" required /></div>
-                <div class="form-group"><label>Hora *</label><input type="time" id="rem-time" value="10:00" required /></div>
-              </div>
-              <div class="form-group" style="margin-top:10px;"><label>Notas</label><input type="text" id="rem-notes" placeholder="Detalles..." /></div>
-              <div style="display:flex;justify-content:flex-end;margin-top:12px;"><button type="submit" class="btn btn-primary">+ Guardar Recordatorio</button></div>
-            </form>
+                <div class="form-group" style="margin-bottom:12px;"><label>Detalles / Agenda</label><textarea id="rem-notes" placeholder="Puntos a revisar..."></textarea></div>
+                <div style="display:flex;gap:10px;flex-wrap:wrap;">
+                  <button type="submit" class="btn btn-save">💾 Guardar Recordatorio</button>
+                  <button type="button" class="btn btn-gcal" onclick="previewNewReminderGCal()">📅 Guardar y Abrir en Google Calendar</button>
+                </div>
+              </form>
+            ` : `<div style="color:var(--text-muted);">Modo Lector: Podés exportar los recordatorios existentes a tu Google Calendar.</div>`}
           </div>
-        ` : ""}
 
-        <div class="panel">
-          <div class="panel-title" style="margin-bottom:12px;">📋 Lista de Recordatorios (${list.length})</div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>Estado</th><th>Fecha y Hora</th><th>Recordatorio</th><th>Rig</th><th>Google Calendar</th><th></th></tr></thead>
-              <tbody>
-                ${list.map(rem => {
-                  const rig = state.rigs.find(r => r.id === rem.rigId);
-                  return `
-                    <tr style="${rem.completed ? 'opacity:0.55;' : ''}">
-                      <td><span class="badge ${rem.completed ? 'st-aprobado' : 'st-revision'}">${rem.completed ? 'Hecho' : 'Pendiente'}</span></td>
-                      <td><strong>${rem.date}</strong> <span style="color:var(--cyan)">${rem.time}</span></td>
-                      <td><strong>${rem.title}</strong><div style="font-size:11.5px;color:var(--text-dim)">${rem.notes || ""}</div></td>
-                      <td>${rig ? `<a href="#/rig/${rig.id}" style="color:var(--primary);font-weight:700;">${rig.name}</a>` : "General"}</td>
-                      <td>
-                        <button class="btn btn-sm btn-gcal" onclick="openGoogleCalendar({title:'[RIG] ${rem.title.replace(/'/g,"")}', dateStr:'${rem.date}', timeStr:'${rem.time}', details:'${(rem.notes||"").replace(/'/g,"")}'})">
-                          📅 Agregar a Calendar
-                        </button>
-                      </td>
-                      <td>
-                        <div style="display:flex;gap:5px;">
-                          ${isAdmin() ? `
-                            <button class="btn btn-sm btn-save" onclick="toggleReminderDone('${rem.id}')">${rem.completed ? "↺" : "✓"}</button>
-                            <button class="btn btn-sm btn-danger" onclick="deleteReminder('${rem.id}')">🗑️</button>
-                          ` : ""}
-                        </div>
-                      </td>
-                    </tr>
-                  `;
-                }).join("")}
-              </tbody>
-            </table>
+          <div class="panel">
+            <div class="panel-header"><div class="panel-title">📅 Agenda de Recordatorios (${reminders.length})</div></div>
+            ${reminders.length === 0 ? `<div style="color:var(--text-dim);">No hay recordatorios creados.</div>` :
+              reminders.map(rem => `
+                <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:9px;padding:12px;margin-bottom:10px;opacity:${rem.completed?0.6:1};">
+                  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+                    <div>
+                      <strong style="text-decoration:${rem.completed?'line-through':'none'};font-size:14px;">${rem.title}</strong>
+                      <div style="font-size:12px;color:var(--cyan);margin-top:2px;">📆 ${rem.date} · ⏰ ${rem.time}</div>
+                      ${rem.notes ? `<div style="font-size:12px;color:var(--text-muted);margin-top:4px;">${rem.notes}</div>` : ""}
+                    </div>
+                    <div style="display:flex;gap:6px;">
+                      <button class="btn btn-sm btn-gcal" onclick="openGoogleCalendar({title:'[RIG] ${rem.title.replace(/'/g,"")}', dateStr:'${rem.date}', timeStr:'${rem.time}', details:'${(rem.notes||"").replace(/'/g,"")}'})">📅 Google Calendar</button>
+                      ${isAdmin() ? `
+                        <button class="btn btn-sm" onclick="toggleReminderDone('${rem.id}')">${rem.completed ? "↩️" : "✓"}</button>
+                        <button class="btn btn-sm btn-danger" onclick="deleteReminder('${rem.id}')">🗑️</button>
+                      ` : ""}
+                    </div>
+                  </div>
+                </div>
+              `).join("")
+            }
           </div>
         </div>
       `;
     }
 
-    function createReminder(e) {
-      e.preventDefault();
+    function addReminder(e, alsoOpenGCal = false) {
+      if (e) e.preventDefault();
       if (!isAdmin()) return;
+      const title = document.getElementById("rem-title").value.trim();
+      const date = document.getElementById("rem-date").value;
+      const time = document.getElementById("rem-time").value;
+      const rigId = document.getElementById("rem-rig").value;
+      const notes = document.getElementById("rem-notes").value.trim();
+      if (!title) return;
       if (!state.reminders) state.reminders = [];
-      state.reminders.unshift({
-        id: "rem-" + Date.now(),
-        title: document.getElementById("rem-title").value.trim(),
-        rigId: document.getElementById("rem-rig").value,
-        date: document.getElementById("rem-date").value,
-        time: document.getElementById("rem-time").value,
-        notes: document.getElementById("rem-notes").value.trim(),
-        completed: false
-      });
-      commitSave("Recordatorio creado");
+      state.reminders.unshift({ id: "rem-" + Date.now(), title, date, time, rigId, notes, completed: false });
+      commitSave("Recordatorio agendado");
+      if (alsoOpenGCal) openGoogleCalendar({ title: `[RIG] ${title}`, dateStr: date, timeStr: time, details: notes });
+    }
+
+    function previewNewReminderGCal() {
+      addReminder(null, true);
     }
 
     function toggleReminderDone(id) {
       if (!isAdmin()) return;
-      const rem = (state.reminders || []).find(x => x.id === id);
-      if (rem) { rem.completed = !rem.completed; commitSave("Recordatorio actualizado"); }
+      const r = (state.reminders || []).find(x => x.id === id);
+      if (r) { r.completed = !r.completed; commitSave("Recordatorio actualizado"); }
     }
 
     function deleteReminder(id) {
@@ -5469,19 +5754,28 @@
     }
 
     // =========================================================================
-    // 11. CENTRO DE ENLACES COMPARTIDOS (?v=L-XXXX / ?v=D-XXXX)
+    // 11. CENTRO DE ENLACES COMPARTIDOS CORTOS (?v=L-XXXX / ?v=D-XXXX / ?v=U-XXXX)
     // =========================================================================
-    function getBaseAppUrl() {
-      if (HAS_GAS_API && SERVER_WEBAPP_URL) {
-        return SERVER_WEBAPP_URL.split("?")[0];
+    function getBaseShareURL() {
+      if (HAS_GAS_API && SERVER_WEBAPP_URL) return SERVER_WEBAPP_URL;
+      const cleanHref = window.location.href.split("#")[0].split("?")[0];
+      if (cleanHref.startsWith("http://") || cleanHref.startsWith("https://")) {
+        return cleanHref;
       }
-      return window.location.origin + window.location.pathname;
+      return "https://rig-management-estudio.web.app/";
     }
 
-    function buildShortShareUrl(code, rigId = "") {
-      const base = getBaseAppUrl();
-      const hashPart = rigId ? `#/rig/${rigId}` : "#/dashboard";
-      return `${base}?v=${encodeURIComponent(code)}${hashPart}`;
+    function buildShortShareLink(code, targetRigId = "") {
+      const base = getBaseShareURL();
+      const sep = base.includes("?") ? "&" : "?";
+      const hashPart = targetRigId ? `#/rig/${targetRigId}` : "#/dashboard";
+      return `${base}${sep}v=${code}${hashPart}`;
+    }
+
+    function buildDirectRigLink(rigId, permission = "colaborador") {
+      const existing = (state.shareLinks || []).find(l => l.active && l.rigId === rigId && l.permission === permission);
+      const code = existing ? existing.id : generateShortCode(permission);
+      return buildShortShareLink(code, rigId);
     }
 
     function openRigShareModal(rigId) {
@@ -5489,7 +5783,6 @@
       if (!rig) return;
       document.getElementById("rsm-rig-id").value = rig.id;
       document.getElementById("rsm-rig-name").textContent = `${rig.name} (${rig.category})`;
-      document.getElementById("rsm-title").textContent = `🔗 Enlace Directo: ${rig.name}`;
       document.getElementById("rsm-perm").value = "colaborador";
       refreshRigShareModalURL();
       document.getElementById("rig-share-modal").classList.add("open");
@@ -5502,126 +5795,119 @@
     function refreshRigShareModalURL() {
       const rigId = document.getElementById("rsm-rig-id").value;
       const perm = document.getElementById("rsm-perm").value;
-      const existing = (state.shareLinks || []).find(l => l.active && l.rigId === rigId && l.permission === perm);
-      const code = existing ? existing.id : generateShortCode(perm);
-      const url = buildShortShareUrl(code, rigId);
+      const url = buildDirectRigLink(rigId, perm);
       document.getElementById("rsm-url-output").value = url;
       document.getElementById("rsm-open-preview").href = url;
     }
 
     function copyRigShareModalURL() {
       const url = document.getElementById("rsm-url-output").value;
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(url).then(() => showToast("📋 Enlace directo copiado al portapapeles"));
-      } else {
-        prompt("Copiá el enlace directo:", url);
-      }
+      copyText(url);
     }
 
     function registerRigShareLinkAndCopy() {
-      if (!isAdmin()) {
-        copyRigShareModalURL();
-        return;
-      }
       const rigId = document.getElementById("rsm-rig-id").value;
       const perm = document.getElementById("rsm-perm").value;
       const rig = state.rigs.find(r => r.id === rigId);
       if (!rig) return;
-      if (!state.shareLinks) state.shareLinks = [];
 
+      if (!state.shareLinks) state.shareLinks = [];
       let linkObj = state.shareLinks.find(l => l.active && l.rigId === rigId && l.permission === perm);
-      if (!linkObj) {
-        const permLabel = perm === "colaborador" ? "Subir + Comentar" : (perm === "comentarista" ? "Comentarista" : (perm === "descarga" ? "Descarga" : "Solo Lectura"));
+      if (!linkObj && isAdmin()) {
         linkObj = {
           id: generateShortCode(perm),
-          label: `${rig.name} (${permLabel})`,
+          label: `${rig.name} (${perm === 'colaborador' ? 'Subir y Comentar' : perm})`,
           permission: perm,
           rigId: rig.id,
           createdAt: todayISO(0),
           active: true
         };
         state.shareLinks.unshift(linkObj);
+        commitSave(`Link directo generado para "${rig.name}"`);
       }
-      const url = buildShortShareUrl(linkObj.id, rig.id);
+      const url = buildShortShareLink(linkObj ? linkObj.id : generateShortCode(perm), rigId);
       document.getElementById("rsm-url-output").value = url;
-      document.getElementById("rsm-open-preview").href = url;
-      copyRigShareModalURL();
-      commitSave(`Enlace directo registrado para ${rig.name}`);
+      copyText(url);
     }
 
     function renderShareCenter(el) {
-      if (!isAdmin()) {
-        el.innerHTML = `<div class="panel">Acceso restringido a administradores.</div>`;
-        return;
-      }
       const links = state.shareLinks || [];
-
       el.innerHTML = `
-        <div class="panel" style="border-left:4px solid var(--cyan);">
-          <div class="panel-title">🔗 Enlaces Cortos Directos para Compartir</div>
-          <p style="font-size:12.5px;color:var(--text-muted);margin-top:6px;">
-            Generá enlaces limpios con código <code>?v=L-XXXX</code> (<strong>Solo Lectura</strong>), <code>?v=D-XXXX</code> (<strong>Lectura + Descarga</strong>), <code>?v=C-XXXX</code> (<strong>Comentarista</strong>) o <code>?v=U-XXXX</code> (<strong>Colaborador: Subir contenido + Comentar</strong>).
-          </p>
-        </div>
-
         <div class="panel">
-          <div class="panel-title" style="margin-bottom:12px;">➕ Crear Nuevo Enlace Compartido</div>
-          <form onsubmit="createShareLink(event)">
+          <div class="panel-header">
+            <div>
+              <div class="panel-title">🔗 Enlaces Cortos Compartidos (Lector, Comentarista, Descarga y Colaborador)</div>
+              <div style="font-size:12.5px;color:var(--text-muted);margin-top:3px;">
+                Podés generar enlaces generales o <strong>enlaces directos a un personaje, vehículo o custom</strong> para que suban archivos y dejen comentarios.
+              </div>
+            </div>
+            <button class="btn btn-save btn-sm" onclick="commitSave('Permisos de enlaces guardados')">💾 Guardar Enlaces</button>
+          </div>
+
+          <form onsubmit="createShareLink(event)" style="background:var(--bg-card);padding:15px;border-radius:10px;border:1px solid var(--border);margin-bottom:18px;">
+            <div style="font-weight:700;margin-bottom:10px;color:var(--cyan);">+ Generar Nuevo Enlace Corto</div>
             <div class="form-grid">
               <div class="form-group">
-                <label>Etiqueta / Destinatario *</label>
-                <input type="text" id="sl-label" required placeholder="Ej: Cliente / Animador / Director de Layout" />
+                <label>Nombre / Destinatario *</label>
+                <input type="text" id="sl-label" required placeholder="Ej: Animador Freelance / Director de Arte" />
+              </div>
+              <div class="form-group">
+                <label>Destino del Enlace *</label>
+                <select id="sl-target-rig">
+                  <option value="">🌐 Todo el Workspace (Dashboard general)</option>
+                  ${state.rigs.map(r => `<option value="${r.id}">🎯 Directo a: ${r.name} (${r.category})</option>`).join("")}
+                </select>
               </div>
               <div class="form-group">
                 <label>Tipo de Permiso *</label>
                 <select id="sl-perm">
-                  <option value="lector">🔒 Solo Lectura (Ver todo, sin descargar ni editar)</option>
-                  <option value="descarga">📥 Lectura + Descarga (Ver todo + descargar archivos habilitados)</option>
-                  <option value="comentarista">💬 Comentarista (Ver todo + dejar comentarios en fichas/revisiones)</option>
-                  <option value="colaborador">📤💬 Colaborador (Subir archivos/MP4 + Comentar + Descargar)</option>
-                </select>
-              </div>
-              <div class="form-group">
-                <label>Asset / Rig Directo (opcional)</label>
-                <select id="sl-rig">
-                  <option value="">Todo el Workspace (Dashboard)</option>
-                  ${state.rigs.map(r => `<option value="${r.id}">${r.name} (${r.category})</option>`).join("")}
+                  <option value="colaborador">📤💬 Colaborador (Subir archivos/contenido + Comentar + Descargar)</option>
+                  <option value="comentarista">💬 Comentarista (Ver + Comentar en Observaciones)</option>
+                  <option value="descarga">📥 Lectura + Descarga (Ver y descargar archivos habilitados)</option>
+                  <option value="lector">🔒 Solo Lectura (Ver sin descargar ni editar)</option>
                 </select>
               </div>
             </div>
             <div style="display:flex;justify-content:flex-end;margin-top:12px;">
-              <button type="submit" class="btn btn-primary">+ Generar Enlace Corto</button>
+              <button type="submit" class="btn btn-primary">+ Crear Enlace Corto</button>
             </div>
           </form>
-        </div>
 
-        <div class="panel">
-          <div class="panel-title" style="margin-bottom:12px;">📋 Enlaces Generados (${links.length})</div>
           <div class="table-wrap">
             <table>
-              <thead>
-                <tr><th>Código</th><th>Etiqueta</th><th>Permiso</th><th>Enlace Corto</th><th>Estado</th><th>Acciones</th></tr>
-              </thead>
+              <thead><tr><th>Código</th><th>Destinatario / Destino</th><th>Permiso</th><th>Enlace Directo</th><th>Estado</th><th>Acciones</th></tr></thead>
               <tbody>
                 ${links.map(l => {
-                  const shortUrl = buildShortShareUrl(l.id, l.rigId || "");
+                  const shortUrl = buildShortShareLink(l.id, l.rigId || "");
+                  const targetRig = l.rigId ? state.rigs.find(r => r.id === l.rigId) : null;
                   return `
                     <tr>
                       <td><span class="ext-pill">${l.id}</span></td>
-                      <td><strong>${l.label}</strong>${l.rigId ? `<div style="font-size:11px;color:var(--cyan);">🎯 Directo a ficha</div>` : ""}</td>
                       <td>
-                        <span class="badge ${l.permission === 'colaborador' || l.permission === 'comentarista' ? 'st-aprobado' : (l.permission === 'descarga' ? 'st-progreso' : 'st-revision')}">
-                          ${l.permission === 'colaborador' ? '📤💬 Colaborador' : (l.permission === 'comentarista' ? '💬 Comentarista' : (l.permission === 'descarga' ? '📥 Lectura + Descarga' : '🔒 Solo Lectura'))}
-                        </span>
+                        <strong>${l.label}</strong>
+                        <div style="font-size:11px;color:${targetRig ? 'var(--cyan)' : 'var(--text-dim)'};">
+                          ${targetRig ? `🎯 Directo a: ${targetRig.name} (${targetRig.category})` : `🌐 Workspace completo · ${l.createdAt}`}
+                        </div>
+                      </td>
+                      <td>
+                        <select onchange="changeLinkPermission('${l.id}', this.value)">
+                          <option value="colaborador" ${l.permission==="colaborador"?"selected":""}>📤💬 Colaborador (Subir y Comentar)</option>
+                          <option value="comentarista" ${l.permission==="comentarista"?"selected":""}>💬 Comentarista</option>
+                          <option value="descarga" ${l.permission==="descarga"?"selected":""}>📥 Lectura + Descarga</option>
+                          <option value="lector" ${l.permission==="lector"?"selected":""}>🔒 Solo Lectura</option>
+                        </select>
                       </td>
                       <td>
                         <div class="short-link-box" title="${shortUrl}">${shortUrl}</div>
                       </td>
-                      <td><span class="badge ${l.active ? 'st-aprobado' : 'st-bloqueado'}">${l.active ? "Activo" : "Revocado"}</span></td>
+                      <td>
+                        <span class="badge ${l.active ? 'st-aprobado' : 'st-bloqueado'}">${l.active ? 'Activo' : 'Revocado'}</span>
+                      </td>
                       <td>
                         <div style="display:flex;gap:6px;">
-                          <button class="btn btn-sm btn-primary" onclick="copyTextToClipboard('${shortUrl}')">📋 Copiar Link</button>
-                          <button class="btn btn-sm" onclick="toggleShareLink('${l.id}')">${l.active ? "Revocar" : "Activar"}</button>
+                          <button class="btn btn-sm btn-primary" onclick="copyText('${shortUrl}')">📋 Copiar</button>
+                          <a href="${shortUrl}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">👁️ Probar</a>
+                          <button class="btn btn-sm" onclick="toggleLinkActive('${l.id}')">${l.active ? 'Revocar' : 'Reactivar'}</button>
                           <button class="btn btn-sm btn-danger" onclick="deleteShareLink('${l.id}')">🗑️</button>
                         </div>
                       </td>
@@ -5638,386 +5924,200 @@
     function createShareLink(e) {
       e.preventDefault();
       if (!isAdmin()) return;
-      if (!state.shareLinks) state.shareLinks = [];
       const label = document.getElementById("sl-label").value.trim();
       const permission = document.getElementById("sl-perm").value;
-      const rigId = document.getElementById("sl-rig") ? document.getElementById("sl-rig").value : "";
+      const rigId = document.getElementById("sl-target-rig")?.value || "";
       const id = generateShortCode(permission);
-      state.shareLinks.unshift({
-        id,
-        label,
-        permission,
-        rigId,
-        createdAt: todayISO(0),
-        active: true
-      });
+      if (!state.shareLinks) state.shareLinks = [];
+      state.shareLinks.unshift({ id, label, permission, rigId, createdAt: todayISO(0), active: true });
       commitSave(`Enlace corto ${id} creado`);
     }
 
-    function copyTextToClipboard(txt) {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(txt).then(() => showToast("📋 Enlace copiado al portapapeles"));
-      } else {
-        prompt("Copiá el enlace:", txt);
-      }
+    function changeLinkPermission(id, newPerm) {
+      if (!isAdmin()) return;
+      const l = state.shareLinks.find(x => x.id === id);
+      if (l) { l.permission = newPerm; commitSave("Permiso de enlace actualizado"); }
     }
 
-    function toggleShareLink(id) {
+    function toggleLinkActive(id) {
       if (!isAdmin()) return;
-      const l = (state.shareLinks || []).find(x => x.id === id);
-      if (l) { l.active = !l.active; commitSave("Estado de enlace actualizado"); }
+      const l = state.shareLinks.find(x => x.id === id);
+      if (l) { l.active = !l.active; commitSave(l.active ? "Enlace reactivado" : "Enlace revocado"); }
     }
 
     function deleteShareLink(id) {
       if (!isAdmin()) return;
-      state.shareLinks = (state.shareLinks || []).filter(x => x.id !== id);
+      state.shareLinks = state.shareLinks.filter(x => x.id !== id);
       commitSave("Enlace eliminado");
     }
 
+    function copyText(txt) {
+      navigator.clipboard.writeText(txt).then(() => showToast("📋 Enlace corto copiado al portapapeles"));
+    }
+
     // =========================================================================
-    // 12. REPORTES, CONFIGURACIÓN CLOUD Y MODALES
+    // 12. REPORTES, EXPORTACIÓN Y CONFIGURACIÓN CLOUD
     // =========================================================================
     function renderReports(el) {
       el.innerHTML = `
         <div class="panel">
-          <div class="panel-header">
-            <div class="panel-title">📑 Exportación de Datos y Reportes</div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="btn btn-primary" onclick="exportCSV()">📊 Exportar CSV</button>
-              ${isAdmin() ? `<button class="btn" onclick="exportJSON()">💾 Respaldo JSON</button>` : ""}
-              <button class="btn" onclick="window.print()">🖨️ Imprimir / Guardar PDF</button>
-            </div>
+          <div class="panel-header"><div class="panel-title">📑 Reportes Individuales e Impresión</div></div>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:16px;">
+            <select id="rep-rig-select" style="min-width:260px;">
+              ${state.rigs.map(r => `<option value="${r.id}">${r.name} (${r.category})</option>`).join("")}
+            </select>
+            <button class="btn btn-primary" onclick="exportSingleRigReport(document.getElementById('rep-rig-select').value)">🖨️ Imprimir / Guardar PDF Ficha</button>
           </div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>Rig</th><th>Carpeta</th><th>Complejidad</th><th>Responsable</th><th>Base</th><th>Customs</th><th>Total Est.</th><th>Real</th><th>Avance</th><th>Entrega</th></tr></thead>
-              <tbody>
-                ${state.rigs.map(r => {
-                  const m = calcRigMetrics(r);
-                  return `
-                    <tr>
-                      <td><strong>${r.name}</strong></td>
-                      <td>${getRigFolderName(r.folderId)}</td>
-                      <td>${r.complexity}</td>
-                      <td>${getAssigneeName(r.assigneeId)}</td>
-                      <td>${r.baseEstDays}d</td>
-                      <td>+${m.customsDays}d</td>
-                      <td><strong>${m.totalEstDays}d</strong></td>
-                      <td>${r.actualDays}d</td>
-                      <td>${m.progress}%</td>
-                      <td>${m.endDate}</td>
-                    </tr>
-                  `;
-                }).join("")}
-              </tbody>
-            </table>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <button class="btn btn-save" onclick="exportJSON()">⬇️ Descargar Respaldo Completo (.JSON)</button>
+            <button class="btn" onclick="exportCSV()">📊 Exportar Tabla General (.CSV)</button>
           </div>
         </div>
       `;
     }
 
     function exportSingleRigReport(rigId) {
-      const rig = state.rigs.find(r => r.id === rigId);
-      if (!rig) return;
-      const m = calcRigMetrics(rig);
-      const w = window.open("", "_blank");
-      w.document.write(`
-        <html><head><title>Reporte Rig — ${rig.name}</title>
-        <style>body{font-family:Arial,sans-serif;padding:28px;color:#111;}h1{border-bottom:2px solid #1886F0;padding-bottom:8px;}table{width:100%;border-collapse:collapse;margin-top:14px;}th,td{border:1px solid #ccc;padding:8px;text-align:left;font-size:13px;}th{background:#f1f5f9;}</style></head>
-        <body>
-          <h1>Ficha Técnica de Rig: ${rig.name}</h1>
-          <p><strong>Carpeta:</strong> ${getRigFolderName(rig.folderId)} | <strong>Categoría:</strong> ${rig.category} | <strong>Complejidad:</strong> ${rig.complexity} | <strong>Estado:</strong> ${rig.status}</p>
-          <p><strong>Responsable:</strong> ${getAssigneeName(rig.assigneeId)} | <strong>Inicio:</strong> ${rig.startDate} | <strong>Entrega Est.:</strong> ${m.endDate}</p>
-          <p><strong>Estimación Total:</strong> ${m.totalEstDays} jornadas (${rig.baseEstDays}d base + ${m.customsDays}d customs + ${m.layoutDays}d layout) | <strong>Real:</strong> ${rig.actualDays}d | <strong>Avance:</strong> ${m.progress}%</p>
-          <p><strong>Observaciones:</strong> ${rig.notes || "Sin observaciones"}</p>
-          <h3>Customs (${(rig.customs||[]).length})</h3>
-          <table><thead><tr><th>Tipo</th><th>Nombre</th><th>Estado</th><th>Est.</th><th>Real</th></tr></thead>
-          <tbody>${(rig.customs||[]).map(c=>`<tr><td>${c.type}</td><td>${c.name}</td><td>${c.status}</td><td>${c.estDays}d</td><td>${c.actualDays}d</td></tr>`).join("") || "<tr><td colspan='5'>Sin customs</td></tr>"}</tbody></table>
-          <h3>Etapas de Producción</h3>
-          <table><thead><tr><th>Etapa</th><th>Estado</th><th>Notas</th></tr></thead>
-          <tbody>${rig.stages.map(s=>`<tr><td>${s.name}</td><td>${s.status}</td><td>${s.notes||""}</td></tr>`).join("")}</tbody></table>
-          <script>window.print();<\/script>
-        </body></html>
-      `);
-      w.document.close();
-    }
-
-    function exportCSV() {
-      const headers = ["ID", "Nombre", "Carpeta", "Categoria", "Complejidad", "Responsable", "Estado", "Inicio", "Entrega_Estimada", "Dias_Base", "Dias_Customs", "Total_Estimado", "Dias_Reales", "Avance_Pct"];
-      const rows = state.rigs.map(r => {
-        const m = calcRigMetrics(r);
-        return [r.id, `"${r.name}"`, `"${getRigFolderName(r.folderId)}"`, `"${r.category}"`, r.complexity, `"${getAssigneeName(r.assigneeId)}"`, `"${r.status}"`, r.startDate, m.endDate, r.baseEstDays, m.customsDays, m.totalEstDays, r.actualDays, m.progress].join(",");
-      });
-      const blob = new Blob(["\uFEFF" + [headers.join(","), ...rows].join("\n")], { type: "text/csv;charset=utf-8;" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = `rig_management_report_${todayISO(0)}.csv`;
-      a.click();
+      navigate("#/rig/" + rigId);
+      setTimeout(() => window.print(), 350);
     }
 
     function exportJSON() {
-      if (!isAdmin()) return;
       const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = `rig_management_backup_${todayISO(0)}.json`;
+      a.download = `rig-management-backup-${todayISO(0)}.json`;
+      a.click();
+    }
+
+    function exportCSV() {
+      const headers = ["ID", "Nombre", "Categoria", "Carpeta", "Complejidad", "Responsable", "Inicio", "Entrega_Est", "Dias_Totales", "Avance_%", "Estado"];
+      const rows = state.rigs.map(r => {
+        const m = calcRigMetrics(r);
+        return [r.id, `"${r.name}"`, `"${r.category}"`, `"${getRigFolderName(r.folderId)}"`, r.complexity, `"${getAssigneeName(r.assigneeId)}"`, r.startDate, m.endDate, m.totalEstDays, m.progress, r.status].join(",");
+      });
+      const blob = new Blob(["﻿" + [headers.join(","), ...rows].join("
+")], { type: "text/csv;charset=utf-8;" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `rigs-produccion-${todayISO(0)}.csv`;
       a.click();
     }
 
     function renderSettings(el) {
-      if (!isAdmin()) {
-        el.innerHTML = `<div class="panel">Solo administradores pueden acceder a la configuración.</div>`;
-        return;
-      }
       el.innerHTML = `
         <div class="panel">
-          <div class="panel-title" style="margin-bottom:10px;">☁️ Sincronización en la Nube y Respaldo Local</div>
-          <p style="font-size:13px;color:var(--text-muted);margin-bottom:14px;">
-            Estado actual: <strong>${HAS_GAS_API ? "Conectado a Google Apps Script + Google Drive" : "Modo Web App Standalone (Firebase Realtime Database + Respaldo Local)"}</strong>.
-          </p>
-          <div class="form-grid" style="margin-bottom:14px;">
-            <div class="form-group">
-              <label>URL Firebase Realtime Database</label>
-              <input type="url" id="set-fb-url" value="${state.firebaseUrl || ''}" oninput="markDirty()" />
-            </div>
-            <div class="form-group">
-              <label>Nombre del Estudio / Workspace</label>
-              <input type="text" id="set-studio" value="${state.studioName}" oninput="markDirty()" />
-            </div>
+          <div class="panel-header">
+            <div class="panel-title">☁️ Sincronización Cloud (Google Drive / Firebase)</div>
+            <button class="btn btn-save btn-sm" onclick="saveCloudSettings()">💾 Guardar Configuración</button>
           </div>
-          <div style="display:flex;gap:10px;flex-wrap:wrap;">
-            <button class="btn btn-save" onclick="saveSettings()">💾 Guardar Configuración</button>
-            <button class="btn" onclick="exportJSON()">⬇️ Descargar Respaldo JSON</button>
-            <button class="btn btn-danger" onclick="resetDemoData()">⚠️ Restaurar Datos Iniciales</button>
+          <div style="background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.35);padding:12px 14px;border-radius:9px;margin-bottom:14px;font-size:13px;">
+            ${HAS_GAS_API
+              ? "✅ <strong>Google Apps Script + Google Drive activos:</strong> Todos tus cambios, carpetas y archivos se guardan directamente en tu Google Drive."
+              : "✅ <strong>Firebase Realtime Database conectado:</strong> Tus datos y archivos se sincronizan automáticamente en la nube con acceso privado."}
           </div>
-        </div>
+          <div class="form-grid">
+            <div class="form-group"><label>Nombre del Estudio</label><input type="text" id="set-studio" value="${state.studioName}" /></div>
+            <div class="form-group"><label>URL Firebase Realtime Database</label><input type="url" id="set-fb" value="${state.firebaseUrl || ''}" /></div>
+          </div>
 
-        <div class="panel" style="border-left:4px solid var(--cyan);">
-          <div class="panel-title" style="margin-bottom:6px;">📧 Alertas Automáticas por Gmail (Asignaciones y Aprobaciones)</div>
-          <p style="font-size:12.5px;color:var(--text-muted);margin-bottom:14px;">
-            Cargá los correos de los miembros en la pestaña <strong>Equipo &amp; Carpetas</strong>. Cuando asignes una tarea o apruebes un rig, el sistema enviará el correo automáticamente si configurás un Webhook de Gmail (Apps Script / Make / Zapier) o abrirá un borrador listo en Gmail.
-          </p>
-          <div style="margin-bottom:12px;">
-            <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-weight:700;font-size:13px;">
-              <input type="checkbox" id="set-gmail-enabled" ${state.gmailAlertsEnabled !== false ? "checked" : ""} onchange="markDirty()" />
-              <span>Activar alertas automáticas por Gmail</span>
-            </label>
-          </div>
-          <div class="form-grid" style="margin-bottom:12px;">
-            <div class="form-group">
-              <label>Webhook de Envío Gmail (URL Apps Script / Make / Zapier, opcional)</label>
-              <input type="url" id="set-gmail-webhook" value="${escapeHtmlAttr(state.gmailWebhookUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" oninput="markDirty()" />
+          <div style="margin-top:16px;padding:14px;border-radius:10px;border:1px solid var(--border);background:var(--bg-card);">
+            <div style="font-weight:700;font-size:13.5px;margin-bottom:6px;color:#fff;">🔐 Control de Acceso por Correo (Administradores vs Equipo)</div>
+            <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">
+              Los correos listados abajo tendrán <strong>permisos completos de Administrador</strong>. Cualquier otro usuario que inicie sesión con correo y contraseña entrará automáticamente en <strong>Modo Equipo (Solo Lectura / Descarga)</strong> sin poder modificar tareas ni timeline.
             </div>
-            <div class="form-group">
-              <label>Correo en Copia (CC opcional, ej: direccion@estudio.com)</label>
-              <input type="email" id="set-gmail-cc" value="${escapeHtmlAttr(state.gmailCcEmail || '')}" placeholder="direccion@estudio.com" oninput="markDirty()" />
+            <div class="form-grid">
+              <div class="form-group">
+                <label>Correos de Administradores (separados por coma)</label>
+                <input type="text" id="set-admin-emails" value="${(state.adminEmails || []).join(', ')}" placeholder="admin@estudio.com, supervisor@estudio.com" />
+              </div>
+              <div class="form-group">
+                <label>Permiso para integrantes no administradores</label>
+                <select id="set-team-dl">
+                  <option value="true" ${state.teamDefaultDownload !== false ? "selected" : ""}>📥 Lectura + Descarga de archivos habilitados</option>
+                  <option value="false" ${state.teamDefaultDownload === false ? "selected" : ""}>🔒 Solo Lectura (sin descarga)</option>
+                </select>
+              </div>
             </div>
           </div>
-          <div style="display:flex;gap:10px;flex-wrap:wrap;">
-            <button class="btn btn-save" onclick="saveSettings()">💾 Guardar Configuración Gmail</button>
-            <button class="btn btn-sm btn-primary" onclick="testGmailAlert()">🧪 Probar Alerta Gmail</button>
+
+          <div style="margin-top:16px;padding:14px;border-radius:10px;border:1px solid rgba(24,134,240,0.4);background:rgba(24,134,240,0.07);">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+              <div style="font-weight:700;font-size:13.5px;color:#fff;">📧 Alertas Automáticas por Gmail al Asignar o Aprobar Tareas</div>
+              <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
+                <input type="checkbox" id="set-gmail-enabled" ${state.gmailAlertsEnabled !== false ? "checked" : ""} />
+                <span>Activar notificaciones por mail</span>
+              </label>
+            </div>
+            <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">
+              Conectá un <strong>Web App de Google Apps Script</strong> (con <code>MailApp.sendEmail</code>) para enviar correos automáticos desde tu Gmail tanto al <strong>asignar una tarea</strong> como al <strong>aprobar un rig</strong> (notificando a los roles y personas configurados en la pestaña <em>🔔 Alertas de Aprobación</em> de cada ficha).
+            </div>
+            <div class="form-grid">
+              <div class="form-group">
+                <label>URL Web App Google Apps Script (Gmail)</label>
+                <input type="url" id="set-gmail-webhook" value="${state.gmailWebhookUrl || ''}" placeholder="https://script.google.com/macros/s/.../exec" />
+              </div>
+              <div class="form-group">
+                <label>Correo en copia (CC) opcional (ej: Supervisor)</label>
+                <input type="email" id="set-gmail-cc" value="${state.gmailCcEmail || ''}" placeholder="supervisor@estudio.com" />
+              </div>
+            </div>
+            <details style="margin-top:10px;font-size:12px;color:var(--text-muted);">
+              <summary style="cursor:pointer;color:var(--cyan);font-weight:700;">📋 Ver código de 10 líneas para pegar en script.google.com</summary>
+              <pre style="margin-top:8px;padding:10px;background:#090e1a;border:1px solid var(--border);border-radius:7px;overflow-x:auto;font-size:11px;color:#e2e8f0;">function doPost(e) {
+  var d = JSON.parse(e.postData.contents);
+  var subject = "[" + (d.eventLabel || "RIG MOHO") + "] " + d.rigName;
+  var body = "Hola " + d.memberName + ",\n\n"
+    + "Actualización en RIG MANAGEMENT SYSTEM:\n"
+    + "• Evento: " + (d.eventLabel || "Actualización") + "\n"
+    + "• Asset / Rig: " + d.rigName + " (" + d.rigCategory + ")\n"
+    + "• Responsable: " + (d.assigneeName || d.memberName) + "\n"
+    + "• Complejidad: " + d.rigComplexity + " (" + d.totalDays + " días)\n"
+    + "• Inicio: " + d.startDate + " | Entrega Est.: " + d.endDate + "\n"
+    + (d.recipientsDetail ? "• Notificados: " + d.recipientsDetail + "\n" : "")
+    + (d.notes ? "• Notas: " + d.notes + "\n" : "")
+    + "\nAbrir ficha directa: " + d.rigUrl;
+  var opts = d.cc ? { cc: d.cc } : {};
+  MailApp.sendEmail(d.to, subject, body, opts);
+  return ContentService.createTextOutput("OK");
+}</pre>
+            </details>
           </div>
         </div>
       `;
     }
 
-    function testGmailAlert() {
-      const sampleRig = state.rigs[0];
-      const targetEmail = (state.team || []).map(m => m.email).find(Boolean) || state.gmailCcEmail || "";
-      if (!targetEmail) {
-        alert("Cargá primero el correo de algún integrante en la pestaña 'Equipo & Carpetas' o un correo en CC.");
-        return;
-      }
-      sendGmailAlertPayload({
-        eventType: "test",
-        rigId: sampleRig ? sampleRig.id : "",
-        rigName: sampleRig ? sampleRig.name : "Prueba",
-        to: [targetEmail],
-        subject: "[RIG MOHO] Prueba de Notificación por Gmail",
-        bodyText: `Esta es una prueba de notificación automática desde RIG MANAGEMENT SYSTEM.\n\nFecha: ${new Date().toLocaleString()}\nWorkspace: ${window.location.href}`
-      });
-    }
-
-    function saveSettings() {
+    function saveCloudSettings() {
       if (!isAdmin()) return;
-      const fbInp = document.getElementById("set-fb-url");
-      const stInp = document.getElementById("set-studio");
-      const gmEn = document.getElementById("set-gmail-enabled");
-      const gmWh = document.getElementById("set-gmail-webhook");
-      const gmCc = document.getElementById("set-gmail-cc");
-      if (fbInp) state.firebaseUrl = fbInp.value.trim();
-      if (stInp) state.studioName = stInp.value.trim() || state.studioName;
-      if (gmEn) state.gmailAlertsEnabled = !!gmEn.checked;
-      if (gmWh) state.gmailWebhookUrl = gmWh.value.trim();
-      if (gmCc) state.gmailCcEmail = gmCc.value.trim();
+      state.studioName = document.getElementById("set-studio").value.trim() || state.studioName;
+      state.firebaseUrl = document.getElementById("set-fb").value.trim();
+      const rawAdmins = (document.getElementById("set-admin-emails")?.value || "")
+        .split(",")
+        .map(s => s.trim().toLowerCase())
+        .filter(Boolean);
+      if (currentAuthUser && currentAuthUser.email && !rawAdmins.includes(currentAuthUser.email.toLowerCase())) {
+        rawAdmins.unshift(currentAuthUser.email.toLowerCase());
+      }
+      state.adminEmails = rawAdmins;
+      state.teamDefaultDownload = document.getElementById("set-team-dl")?.value === "true";
+      state.gmailAlertsEnabled = !!document.getElementById("set-gmail-enabled")?.checked;
+      state.gmailWebhookUrl = (document.getElementById("set-gmail-webhook")?.value || "").trim();
+      state.gmailCcEmail = (document.getElementById("set-gmail-cc")?.value || "").trim();
       commitSave("Configuración guardada");
     }
 
-    function resetDemoData() {
-      if (!isAdmin()) return;
-      if (confirm("¿Restaurar todos los datos iniciales de demostración?")) {
-        state = buildDefaultState();
-        commitSave("Datos iniciales restaurados");
-      }
-    }
-
-    function toggleMasterExpand(masterId) {
-      if (collapsedMasterIds.has(masterId)) {
-        collapsedMasterIds.delete(masterId);
-      } else {
-        collapsedMasterIds.add(masterId);
-      }
-      renderCurrentRoute();
-    }
-
-    function openGroupMasterModal(editMasterId = "", defaultCategory = "Personaje Principal") {
-      if (!isAdmin()) return;
-      const modal = document.getElementById("group-master-modal");
-      const editIdInp = document.getElementById("gm-edit-id");
-      const nameInp = document.getElementById("gm-name");
-      const catSel = document.getElementById("gm-category");
-      const folSel = document.getElementById("gm-folder");
-      const assSel = document.getElementById("gm-assignee");
-      const delBtn = document.getElementById("gm-delete-btn");
-      const listDiv = document.getElementById("gm-children-list");
-
-      folSel.innerHTML = `<option value="">Sin carpeta</option>` + (state.rigFolders || []).map(f => `<option value="${f.id}">📁 ${f.name}</option>`).join("");
-      assSel.innerHTML = `<option value="">Sin asignar</option>` + state.team.map(t => `<option value="${t.id}">${t.name}</option>`).join("");
-
-      let existingMaster = null;
-      if (editMasterId) {
-        existingMaster = state.rigs.find(r => r.id === editMasterId);
-      }
-
-      if (existingMaster) {
-        editIdInp.value = existingMaster.id;
-        nameInp.value = existingMaster.name;
-        catSel.value = existingMaster.category || defaultCategory;
-        folSel.value = existingMaster.folderId || "";
-        assSel.value = existingMaster.assigneeId || "";
-        delBtn.style.display = "inline-flex";
-      } else {
-        editIdInp.value = "";
-        nameInp.value = "";
-        catSel.value = defaultCategory;
-        folSel.value = "";
-        assSel.value = state.team[0]?.id || "";
-        delBtn.style.display = "none";
-      }
-
-      const candidates = state.rigs.filter(r => !r.isMasterGroup && r.id !== editMasterId);
-      listDiv.innerHTML = candidates.map(r => {
-        const isChecked = existingMaster ? r.parentRigId === existingMaster.id : false;
-        const otherParent = (!isChecked && r.parentRigId) ? state.rigs.find(p => p.id === r.parentRigId) : null;
-        return `
-          <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;background:var(--bg-card);border:1px solid var(--border);cursor:pointer;font-size:12.5px;">
-            <span style="display:flex;align-items:center;gap:8px;">
-              <input type="checkbox" class="gm-child-cb" value="${r.id}" ${isChecked ? "checked" : ""} />
-              <strong>${r.name}</strong>
-              <span style="color:var(--text-dim);font-size:11px;">(${r.category} · ${calcRigMetrics(r).totalEstDays}d)</span>
-            </span>
-            ${otherParent ? `<span style="font-size:10.5px;color:var(--yellow);">En "${otherParent.name}"</span>` : ""}
-          </label>
-        `;
-      }).join("");
-
-      modal.classList.add("open");
-    }
-
-    function closeGroupMasterModal() {
-      document.getElementById("group-master-modal").classList.remove("open");
-    }
-
-    function handleSaveMasterGroup(e) {
-      e.preventDefault();
-      if (!isAdmin()) return;
-      const editId = document.getElementById("gm-edit-id").value;
-      const name = document.getElementById("gm-name").value.trim();
-      if (!name) return;
-      const category = document.getElementById("gm-category").value;
-      const folderId = document.getElementById("gm-folder").value;
-      const assigneeId = document.getElementById("gm-assignee").value;
-      const selectedChildIds = Array.from(document.querySelectorAll(".gm-child-cb:checked")).map(cb => cb.value);
-
-      let master;
-      if (editId) {
-        master = state.rigs.find(r => r.id === editId);
-      }
-      if (!master) {
-        master = {
-          id: "grp-" + Date.now(),
-          name,
-          category,
-          folderId,
-          complexity: "Personalizada",
-          assigneeId,
-          startDate: todayISO(0),
-          baseEstDays: 0,
-          actualDays: 0,
-          status: "en progreso",
-          isMasterGroup: true,
-          notes: "Tarea agrupadora desplegable de subtareas.",
-          files: [],
-          customs: [],
-          stages: createStages(0, -1),
-          layoutReviews: [],
-          history: [{ date: new Date().toLocaleString(), action: `Tarea agrupada "${name}" creada` }]
-        };
-        state.rigs.unshift(master);
-      } else {
-        master.name = name;
-        master.category = category;
-        master.folderId = folderId;
-        master.assigneeId = assigneeId;
-        master.isMasterGroup = true;
-        if (!master.history) master.history = [];
-        master.history.unshift({ date: new Date().toLocaleString(), action: `Grupo actualizado (${selectedChildIds.length} subtareas)` });
-      }
-
-      state.rigs.forEach(r => {
-        if (r.id === master.id) return;
-        if (selectedChildIds.includes(r.id)) {
-          r.parentRigId = master.id;
-        } else if (r.parentRigId === master.id) {
-          delete r.parentRigId;
-        }
-      });
-
-      collapsedMasterIds.delete(master.id);
-      closeGroupMasterModal();
-      commitSave(`Tarea agrupada "${name}" guardada`);
-    }
-
-    function removeSubtaskFromMaster(childId) {
-      if (!isAdmin()) return;
-      const ch = state.rigs.find(r => r.id === childId);
-      if (ch && ch.parentRigId) {
-        delete ch.parentRigId;
-        commitSave(`"${ch.name}" separada del grupo`);
-      }
-    }
-
-    function deleteMasterGroupFromModal() {
-      if (!isAdmin()) return;
-      const editId = document.getElementById("gm-edit-id").value;
-      if (!editId) return;
-      const master = state.rigs.find(r => r.id === editId);
-      if (!master) return;
-      if (confirm(`¿Eliminar el grupo "${master.name}"? Las subtareas internas seguirán existiendo de forma independiente.`)) {
-        state.rigs.forEach(r => { if (r.parentRigId === editId) delete r.parentRigId; });
-        state.rigs = state.rigs.filter(r => r.id !== editId);
-        closeGroupMasterModal();
-        commitSave(`Grupo "${master.name}" eliminado`);
-      }
-    }
-
+    // =========================================================================
+    // 13. MODALES CRUD (NUEVO RIG, DUPLICAR, ELIMINAR)
+    // =========================================================================
     function openNewRigModal(defaultCategory = "Personaje Principal") {
       if (!isAdmin()) return;
       document.getElementById("nr-category").value = defaultCategory;
-      document.getElementById("nr-folder").innerHTML = `<option value="">Sin carpeta</option>` + (state.rigFolders || []).map(f => `<option value="${f.id}">📁 ${f.name}</option>`).join("");
-      document.getElementById("nr-assignee").innerHTML = `<option value="">Sin asignar</option>` + state.team.map(t => `<option value="${t.id}">${t.name}</option>`).join("");
       document.getElementById("nr-start").value = todayISO(0);
-      onNewRigComplexityChange();
+      document.getElementById("nr-folder").innerHTML =
+        `<option value="">Sin carpeta</option>` +
+        (state.rigFolders || []).map(f => `<option value="${f.id}">📁 ${f.name}</option>`).join("");
+      document.getElementById("nr-assignee").innerHTML =
+        `<option value="">Sin asignar</option>` +
+        state.team.map(t => `<option value="${t.id}">${t.name}</option>`).join("");
       document.getElementById("new-rig-modal").classList.add("open");
     }
 
@@ -6026,8 +6126,8 @@
     }
 
     function onNewRigComplexityChange() {
-      const c = document.getElementById("nr-complexity").value;
-      if (COMPLEXITY_DEFAULTS[c]) document.getElementById("nr-days").value = COMPLEXITY_DEFAULTS[c];
+      const val = document.getElementById("nr-complexity").value;
+      if (COMPLEXITY_DEFAULTS[val]) document.getElementById("nr-days").value = COMPLEXITY_DEFAULTS[val];
     }
 
     function handleCreateRig(e) {
@@ -6044,16 +6144,17 @@
 
       const newRig = {
         id: "rig-" + Date.now(), name, category, folderId, complexity, assigneeId, startDate,
-        baseEstDays, actualDays: 0, status: "pendiente", notes,
-        files: [], customs: [], stages: createStages(0, -1), layoutReviews: [],
-        history: [{ date: new Date().toLocaleString(), action: "Ficha creada en el sistema" }]
+        baseEstDays, actualDays: 0, status: "pendiente", notes, files: [], customs: [],
+        stages: createStages(0, -1), layoutReviews: [],
+        history: [{ date: new Date().toLocaleString(), action: `Ficha creada (${complexity})` }]
       };
-      state.rigs.unshift(newRig);
+      state.rigs.push(newRig);
       closeNewRigModal();
       commitSave(`Ficha "${name}" creada`);
       if (assigneeId) {
         sendGmailAssignmentAlert(newRig, "Nueva tarea asignada");
       }
+      navigate("#/rig/" + newRig.id);
     }
 
     function duplicateRig(rigId) {
@@ -6063,63 +6164,213 @@
       const copy = JSON.parse(JSON.stringify(orig));
       copy.id = "rig-" + Date.now();
       copy.name = orig.name + " (Copia)";
+      copy.status = "pendiente";
+      copy.actualDays = 0;
       copy.files = [];
-      copy.history.unshift({ date: new Date().toLocaleString(), action: `Duplicado desde ${orig.name}` });
-      state.rigs.unshift(copy);
-      commitSave(`Copia de "${orig.name}" creada`);
+      copy.stages = createStages(0, -1);
+      copy.history = [{ date: new Date().toLocaleString(), action: `Duplicado desde ${orig.name}` }];
+      state.rigs.push(copy);
+      commitSave(`Rig "${copy.name}" duplicado`);
     }
 
     function deleteRig(rigId) {
       if (!isAdmin()) return;
-      const rig = state.rigs.find(r => r.id === rigId);
-      if (!rig) return;
-      if (confirm(`¿Eliminar permanentemente la ficha de "${rig.name}"?`)) {
-        state.rigs = state.rigs.filter(r => r.id !== rigId);
-        commitSave(`"${rig.name}" eliminado`);
+      const r = state.rigs.find(x => x.id === rigId);
+      if (r && confirm(`¿Eliminar "${r.name}"?`)) {
+        if (r.isMasterGroup) {
+          state.rigs.forEach(ch => { if (ch.parentRigId === r.id) delete ch.parentRigId; });
+        }
+        state.rigs = state.rigs.filter(x => x.id !== rigId);
+        commitSave(`"${r.name}" eliminado`);
       }
     }
 
+    // =========================================================================
+    // 14. AGRUPACIÓN DE TAREAS EN TAREAS MÁS GRANDES (MASTER GROUP DESPLEGABLE)
+    // =========================================================================
+    function toggleMasterExpand(masterId) {
+      if (collapsedMasterIds.has(masterId)) collapsedMasterIds.delete(masterId);
+      else collapsedMasterIds.add(masterId);
+      renderCurrentRoute();
+    }
+
+    function removeSubtaskFromMaster(childId) {
+      if (!isAdmin()) return;
+      const ch = state.rigs.find(r => r.id === childId);
+      if (ch && ch.parentRigId) {
+        delete ch.parentRigId;
+        commitSave(`"${ch.name}" separada de la tarea agrupada`);
+      }
+    }
+
+    function openGroupMasterModal(editMasterId = "", defaultCat = "Personaje Principal") {
+      if (!isAdmin()) return;
+      const modal = document.getElementById("group-master-modal");
+      const editInput = document.getElementById("gm-edit-id");
+      const nameInput = document.getElementById("gm-name");
+      const catSel = document.getElementById("gm-category");
+      const folderSel = document.getElementById("gm-folder");
+      const asgSel = document.getElementById("gm-assignee");
+      const listBox = document.getElementById("gm-children-list");
+      const delBtn = document.getElementById("gm-delete-btn");
+
+      folderSel.innerHTML = `<option value="">Sin carpeta</option>` +
+        (state.rigFolders || []).map(f => `<option value="${f.id}">📁 ${f.name}</option>`).join("");
+      asgSel.innerHTML = `<option value="">Sin asignar</option>` +
+        (state.team || []).map(t => `<option value="${t.id}">${t.name}</option>`).join("");
+
+      const existingMaster = editMasterId ? state.rigs.find(r => r.id === editMasterId) : null;
+      if (existingMaster) {
+        editInput.value = existingMaster.id;
+        nameInput.value = existingMaster.name;
+        catSel.value = existingMaster.category || defaultCat;
+        folderSel.value = existingMaster.folderId || "";
+        asgSel.value = existingMaster.assigneeId || "";
+        delBtn.style.display = "inline-flex";
+      } else {
+        editInput.value = "";
+        nameInput.value = "";
+        catSel.value = defaultCat;
+        folderSel.value = "";
+        asgSel.value = "";
+        delBtn.style.display = "none";
+      }
+
+      const candidateRigs = state.rigs.filter(r => !r.isMasterGroup && (!r.parentRigId || r.parentRigId === editMasterId));
+      listBox.innerHTML = candidateRigs.length === 0
+        ? `<div style="color:var(--text-dim);font-size:12px;">No hay tareas sueltas disponibles para agrupar.</div>`
+        : candidateRigs.map(r => {
+            const cm = calcRigMetrics(r);
+            const checked = existingMaster && r.parentRigId === existingMaster.id ? "checked" : "";
+            return `
+              <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;background:var(--bg-panel);border:1px solid var(--border);cursor:pointer;">
+                <span style="display:flex;align-items:center;gap:8px;color:#fff;font-size:12.5px;">
+                  <input type="checkbox" name="gm-child-chk" value="${r.id}" ${checked} />
+                  <strong>${r.name}</strong>
+                  <span style="color:var(--text-dim);font-size:11px;">(${r.category})</span>
+                </span>
+                <span style="font-size:11px;color:var(--cyan);">${r.startDate} · ${cm.totalEstDays}d</span>
+              </label>
+            `;
+          }).join("");
+
+      modal.classList.add("open");
+    }
+
+    function closeGroupMasterModal() {
+      document.getElementById("group-master-modal").classList.remove("open");
+    }
+
+    function handleSaveMasterGroup(e) {
+      e.preventDefault();
+      if (!isAdmin()) return;
+      const editId = document.getElementById("gm-edit-id").value;
+      const name = document.getElementById("gm-name").value.trim();
+      const category = document.getElementById("gm-category").value;
+      const folderId = document.getElementById("gm-folder").value;
+      const assigneeId = document.getElementById("gm-assignee").value;
+      const selectedIds = Array.from(document.querySelectorAll('input[name="gm-child-chk"]:checked')).map(el => el.value);
+
+      if (selectedIds.length === 0) {
+        alert("⚠️ Seleccioná al menos una tarea para incluir dentro de esta tarea agrupada.");
+        return;
+      }
+
+      let masterRig = editId ? state.rigs.find(r => r.id === editId) : null;
+      if (!masterRig) {
+        masterRig = {
+          id: "master-" + Date.now(),
+          name,
+          category,
+          folderId,
+          complexity: "Alta",
+          assigneeId,
+          startDate: todayISO(0),
+          baseEstDays: 1,
+          actualDays: 0,
+          status: "en progreso",
+          isMasterGroup: true,
+          notes: "Tarea principal agrupadora (desplegable).",
+          files: [],
+          customs: [],
+          stages: createStages(0, -1),
+          layoutReviews: [],
+          history: [{ date: new Date().toLocaleString(), action: `Tarea agrupada creada con ${selectedIds.length} subtareas` }]
+        };
+        const firstChildIdx = state.rigs.findIndex(r => selectedIds.includes(r.id));
+        if (firstChildIdx >= 0) state.rigs.splice(firstChildIdx, 0, masterRig);
+        else state.rigs.unshift(masterRig);
+      } else {
+        masterRig.name = name;
+        masterRig.category = category;
+        masterRig.folderId = folderId;
+        masterRig.assigneeId = assigneeId;
+        masterRig.isMasterGroup = true;
+      }
+
+      state.rigs.forEach(r => {
+        if (r.parentRigId === masterRig.id && !selectedIds.includes(r.id)) {
+          delete r.parentRigId;
+        }
+        if (selectedIds.includes(r.id)) {
+          r.parentRigId = masterRig.id;
+        }
+      });
+
+      calcRigMetrics(masterRig);
+      collapsedMasterIds.delete(masterRig.id);
+      closeGroupMasterModal();
+      commitSave(`Tarea agrupada "${masterRig.name}" guardada (${selectedIds.length} subtareas)`);
+    }
+
+    function deleteMasterGroupFromModal() {
+      if (!isAdmin()) return;
+      const editId = document.getElementById("gm-edit-id").value;
+      if (!editId) return;
+      closeGroupMasterModal();
+      deleteRig(editId);
+    }
+
+    // =========================================================================
+    // 15. COMENTARIOS EN FICHAS DE RIGS / VEHÍCULOS / CUSTOMS
+    // =========================================================================
     function addRigComment(e, rigId) {
       e.preventDefault();
       if (!isAdmin() && !canCommentObservations() && !canUploadContent()) return;
       const rig = state.rigs.find(r => r.id === rigId);
       if (!rig) return;
       if (!rig.comments) rig.comments = [];
-      if (!rig.history) rig.history = [];
-      const author = document.getElementById("rc-author").value.trim() || (isAdmin() ? "Administrador" : readOnlySession.label);
+      const author = document.getElementById("rc-author").value.trim() || "Colaborador";
       const link = document.getElementById("rc-link").value.trim();
       const text = document.getElementById("rc-text").value.trim();
       if (!text) return;
+
       rig.comments.unshift({
         id: "cmt-" + Date.now(),
         author,
-        text,
         link,
+        text,
         date: new Date().toLocaleString()
       });
+      if (!rig.history) rig.history = [];
       rig.history.unshift({
         date: new Date().toLocaleString(),
         action: `Comentario agregado por ${author}`
       });
-      commitSave(`Comentario publicado en ${rig.name}`);
+      commitRigPatchSave(rigId, `Comentario publicado en ${rig.name}`);
     }
 
     function deleteRigComment(rigId, idx) {
       if (!isAdmin()) return;
       const rig = state.rigs.find(r => r.id === rigId);
-      if (rig && rig.comments && rig.comments[idx]) {
+      if (rig && rig.comments) {
         rig.comments.splice(idx, 1);
-        commitSave("Comentario eliminado");
+        commitRigPatchSave(rigId, "Comentario eliminado");
       }
     }
 
-    // =========================================================================
-    // 13. ARRANQUE INICIAL
-    // =========================================================================
-    window.addEventListener("DOMContentLoaded", () => {
-      if (!window.location.hash) window.location.hash = "#/dashboard";
-      bootstrapApp();
-    });
+    // INICIAR APLICACIÓN PROTEGIDA POR FIREBASE AUTH
+    bootstrapApp();
   </script>
 </body>
 </html>
