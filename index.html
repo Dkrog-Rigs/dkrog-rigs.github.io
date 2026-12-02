@@ -1104,6 +1104,11 @@
 
     let storageSdkPromise = null;
 
+    function getStorageInstanceForBucket(bucketUrl) {
+      if (typeof firebase === "undefined" || typeof firebase.storage !== "function") return null;
+      return bucketUrl ? firebase.app().storage(bucketUrl) : firebase.storage();
+    }
+
     function ensureStorageSdk() {
       if (fbStorage) return Promise.resolve(fbStorage);
       if (typeof firebase !== "undefined" && typeof firebase.storage === "function") {
@@ -1111,11 +1116,20 @@
           fbStorage = firebase.storage();
           return Promise.resolve(fbStorage);
         } catch (e) {
-          return Promise.resolve(null);
+          console.warn("Storage inicial no disponible:", e);
         }
       }
       if (!storageSdkPromise) {
         storageSdkPromise = new Promise((resolve) => {
+          const existing = document.querySelector('script[src*="firebase-storage-compat.js"]');
+          if (existing) {
+            existing.addEventListener("load", () => {
+              try { fbStorage = firebase.storage(); } catch (_) { fbStorage = null; }
+              resolve(fbStorage);
+            }, { once: true });
+            existing.addEventListener("error", () => resolve(null), { once: true });
+            return;
+          }
           const script = document.createElement("script");
           script.src = "https://www.gstatic.com/firebasejs/10.14.1/firebase-storage-compat.js";
           script.async = true;
@@ -1136,6 +1150,60 @@
         });
       }
       return storageSdkPromise;
+    }
+
+    async function uploadFileToFirebaseStorage(file, rigId, fileId, safeName, onProgressBytes) {
+      await ensureStorageSdk();
+      const primaryBucket = FIREBASE_CONFIG.storageBucket || "";
+      const altBucket = primaryBucket.endsWith(".firebasestorage.app")
+        ? primaryBucket.replace(/\.firebasestorage\.app$/, ".appspot.com")
+        : (primaryBucket.endsWith(".appspot.com")
+            ? primaryBucket.replace(/\.appspot\.com$/, ".firebasestorage.app")
+            : "");
+      const candidateBuckets = [null, primaryBucket, altBucket].filter((v, idx, arr) => v !== undefined && arr.indexOf(v) === idx);
+
+      let lastErr = null;
+      for (const bucketCandidate of candidateBuckets) {
+        const storageInst = bucketCandidate === null
+          ? fbStorage
+          : getStorageInstanceForBucket(`gs://${bucketCandidate}`);
+        if (!storageInst) continue;
+
+        try {
+          const storageRef = storageInst.ref(`rigs/${rigId}/${fileId}_${safeName}`);
+          const metadata = { contentType: file.type || "application/octet-stream" };
+          const uploadTask = storageRef.put(file, metadata);
+          const snapshot = await new Promise((resolve, reject) => {
+            uploadTask.on(
+              "state_changed",
+              (snap) => {
+                if (typeof onProgressBytes === "function") {
+                  onProgressBytes(snap.bytesTransferred || 0);
+                }
+              },
+              (err) => reject(err),
+              () => resolve(uploadTask.snapshot)
+            );
+          });
+          if (bucketCandidate) {
+            fbStorage = storageInst;
+            FIREBASE_CONFIG.storageBucket = bucketCandidate;
+          }
+          const downloadUrl = await snapshot.ref.getDownloadURL();
+          return {
+            downloadUrl,
+            storagePath: snapshot.ref.fullPath
+          };
+        } catch (err) {
+          lastErr = err;
+          if (err?.code === "storage/bucket-not-found" && bucketCandidate !== candidateBuckets[candidateBuckets.length - 1]) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (lastErr) throw lastErr;
+      return null;
     }
 
     if (typeof firebase !== "undefined") {
@@ -3499,8 +3567,13 @@
     }
 
     async function processUploadedFiles(rigId, fileList) {
-      const files = Array.from(fileList || []);
+      const files = Array.from(fileList || []).filter(f => f && f.name);
       if (!files.length) return;
+
+      if (!isAdmin() && !canUploadContent()) {
+        alert("🔒 No tenés permisos para subir archivos en este rig.");
+        return;
+      }
 
       normalizeStateArrays();
       const rig = state.rigs.find(r => r.id === rigId);
@@ -3513,102 +3586,113 @@
 
       isUploadingFile = true;
       uploadStatusText = `Subiendo ${files.length} archivo(s)... 0%`;
-      renderCurrentRoute();
+      updateLiveUploadProgress(uploadStatusText);
 
       const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0) || 1;
       const perFileBytes = new Array(files.length).fill(0);
+      const uploadedRecords = [];
+      const failedFiles = [];
 
       try {
-        const uploadTasks = files.map(async (file, i) => {
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i];
           const parts = file.name.split(".");
           const ext = parts.length > 1 ? parts.pop() : "file";
           const fileId = "file-" + Date.now() + "-" + i;
+          const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
 
-          if (HAS_GAS_API) {
-            const { base64 } = await fileToBase64(file);
-            return await new Promise((resolve, reject) => {
-              google.script.run
-                .withSuccessHandler((res) => resolve(res && res.fileRecord ? res.fileRecord : null))
-                .withFailureHandler((err) => reject(err))
-                .uploadRigFileToDrive(rigId, file.name, file.type || "application/octet-stream", base64, SERVER_VIEW_CODE);
+          try {
+            if (HAS_GAS_API) {
+              updateLiveUploadProgress(`Subiendo ${file.name} (${i + 1}/${files.length})...`);
+              const { base64 } = await fileToBase64(file);
+              const rec = await new Promise((resolve, reject) => {
+                google.script.run
+                  .withSuccessHandler((res) => resolve(res && res.fileRecord ? res.fileRecord : null))
+                  .withFailureHandler((err) => reject(err))
+                  .uploadRigFileToDrive(rigId, file.name, file.type || "application/octet-stream", base64, SERVER_VIEW_CODE);
+              });
+              if (rec) uploadedRecords.push(rec);
+              continue;
+            }
+
+            const storageRes = await uploadFileToFirebaseStorage(file, rigId, fileId, safeName, (transferred) => {
+              perFileBytes[i] = transferred;
+              const sumTransferred = perFileBytes.reduce((a, b) => a + b, 0);
+              const pct = Math.min(99, Math.round((sumTransferred / totalBytes) * 100));
+              updateLiveUploadProgress(`Subiendo ${files.length} archivo(s)... ${pct}%`);
             });
+
+            if (storageRes && storageRes.downloadUrl) {
+              uploadedRecords.push({
+                id: fileId,
+                name: file.name,
+                ext,
+                size: file.size,
+                uploadedAt: new Date().toLocaleString(),
+                downloadUrl: storageRes.downloadUrl,
+                storagePath: storageRes.storagePath,
+                allowReaderDownload: false
+              });
+              continue;
+            }
+
+            if (file.size <= 4 * 1024 * 1024) {
+              const { dataUrl } = await fileToBase64(file);
+              uploadedRecords.push({
+                id: fileId,
+                name: file.name,
+                ext,
+                size: file.size,
+                uploadedAt: new Date().toLocaleString(),
+                dataUrl,
+                allowReaderDownload: false
+              });
+            } else {
+              failedFiles.push(`${file.name}: Firebase Storage no disponible y supera el límite local de 4 MB.`);
+            }
+          } catch (fileErr) {
+            console.error("Error subiendo archivo individual:", file.name, fileErr);
+            let detail = fileErr?.message || String(fileErr);
+            if (fileErr?.code === "storage/unauthorized") {
+              detail = "Permiso denegado (storage/unauthorized). Revisá las Reglas de Firebase Storage.";
+            } else if (fileErr?.code === "storage/bucket-not-found") {
+              detail = "Bucket no encontrado en Firebase Storage.";
+            } else if (fileErr?.code === "storage/retry-limit-exceeded" || fileErr?.code === "storage/canceled") {
+              detail = "Conexión interrumpida o límite de reintentos al subir.";
+            }
+            failedFiles.push(`${file.name}: ${detail}`);
           }
+        }
 
-          await ensureStorageSdk();
-          if (fbStorage) {
-            const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-            const storageRef = fbStorage.ref(`rigs/${rigId}/${fileId}_${safeName}`);
-            const metadata = {
-              contentType: file.type || "application/octet-stream"
-            };
-            const uploadTask = storageRef.put(file, metadata);
-            const snapshot = await new Promise((resolve, reject) => {
-              uploadTask.on(
-                "state_changed",
-                (snap) => {
-                  perFileBytes[i] = snap.bytesTransferred || 0;
-                  const sumTransferred = perFileBytes.reduce((a, b) => a + b, 0);
-                  const pct = Math.min(99, Math.round((sumTransferred / totalBytes) * 100));
-                  updateLiveUploadProgress(`Subiendo ${files.length} archivo(s)... ${pct}%`);
-                },
-                (err) => reject(err),
-                () => resolve(uploadTask.snapshot)
-              );
-            });
-            const downloadUrl = await snapshot.ref.getDownloadURL();
-            return {
-              id: fileId,
-              name: file.name,
-              ext,
-              size: file.size,
-              uploadedAt: new Date().toLocaleString(),
-              downloadUrl: downloadUrl,
-              storagePath: snapshot.ref.fullPath,
-              allowReaderDownload: false
-            };
-          }
-
-          const { dataUrl } = await fileToBase64(file);
-          return {
-            id: fileId,
-            name: file.name,
-            ext,
-            size: file.size,
-            uploadedAt: new Date().toLocaleString(),
-            dataUrl: file.size <= 4 * 1024 * 1024 ? dataUrl : "#",
-            allowReaderDownload: false
-          };
-        });
-
-        const uploadedRecords = (await Promise.all(uploadTasks)).filter(Boolean);
         const uploadedCount = uploadedRecords.length;
-
         if (uploadedCount > 0) {
-          rig.files.push(...uploadedRecords);
-          rig.history.unshift({
+          const freshRig = state.rigs.find(r => r.id === rigId) || rig;
+          freshRig.files = asArray(freshRig.files);
+          freshRig.history = asArray(freshRig.history);
+          freshRig.files.push(...uploadedRecords);
+          freshRig.history.unshift({
             date: new Date().toLocaleString(),
-            action: `Archivo(s) subido(s) (${uploadedCount}) a ${rig.name}`
+            action: `Archivo(s) subido(s) (${uploadedCount}) a ${freshRig.name}`
           });
+
+          if (!HAS_GAS_API) {
+            await commitRigPatchSave(rigId, `Archivo(s) (${uploadedCount}) subido(s) y guardado(s)`);
+          } else {
+            showToast("☁️ Archivo(s) subido(s) a Google Drive");
+          }
         }
 
-        isUploadingFile = false;
-        uploadStatusText = "";
+        if (failedFiles.length > 0) {
+          alert(
+            (uploadedCount > 0 ? `⚠️ Se subieron ${uploadedCount} archivo(s), pero fallaron ${failedFiles.length}:
 
-        if (!HAS_GAS_API) {
-          await commitRigPatchSave(rigId, `Archivo(s) (${uploadedCount}) subido(s) y guardado(s)`);
-        } else {
-          renderCurrentRoute();
-          showToast("☁️ Archivo(s) subido(s) a Google Drive");
+` : "❌ No se pudo subir el archivo:
+
+") +
+            failedFiles.join("
+")
+          );
         }
-      } catch (err) {
-        console.error("Error al subir archivo:", err);
-        let detail = err?.message || String(err);
-        if (err?.code === "storage/unauthorized") {
-          detail = "Permiso denegado (storage/unauthorized). Revisá las Reglas de Firebase Storage en tu consola.";
-        } else if (err?.code === "storage/bucket-not-found") {
-          detail = "Bucket no encontrado. Verificá que Firebase Storage esté inicializado en Firebase Console.";
-        }
-        alert("❌ Error al subir archivo a Firebase Storage:\n" + detail);
       } finally {
         isUploadingFile = false;
         uploadStatusText = "";
