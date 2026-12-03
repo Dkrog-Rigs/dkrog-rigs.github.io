@@ -7,6 +7,8 @@
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin />
   <link rel="preconnect" href="https://rig-management-estudio-default-rtdb.firebaseio.com" crossorigin />
   <link rel="preconnect" href="https://rig-management-estudio.firebaseapp.com" crossorigin />
+  <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin />
+  <link rel="preconnect" href="https://securetoken.googleapis.com" crossorigin />
   <style>
     :root {
       --bg-app: #090e1a;
@@ -788,10 +790,6 @@
 </head>
 <body>
 
-  <!-- FIREBASE SDK (COMPAT PARA ARCHIVO STANDALONE) -->
-  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
 
   <!-- PANTALLA DE LOGIN PRIVADO -->
   <div class="cloud-loader" id="auth-gate" style="display:none;background:radial-gradient(circle at top, #131f3a 0%, #070b14 100%);padding:20px;">
@@ -830,7 +828,7 @@
   <div class="cloud-loader" id="cloud-loader">
     <div class="spinner"></div>
     <div style="font-weight:700;font-size:15px;">Iniciando RIG MANAGEMENT SYSTEM...</div>
-    <div style="font-size:12px;color:var(--text-muted);">Cargando espacios, carpetas y permisos de acceso</div>
+    <div id="cloud-loader-text" style="font-size:12px;color:var(--text-muted);">Cargando espacios, carpetas y permisos de acceso</div>
   </div>
 
   <!-- SIDEBAR (ESTILO CLICKUP) -->
@@ -1081,6 +1079,11 @@
   <!-- TOAST -->
   <div class="toast" id="toast">✓ Cambios guardados</div>
 
+  <!-- FIREBASE SDK (COMPAT PARA ARCHIVO STANDALONE) -->
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
+
   <script>
     // =========================================================================
     // 0. CONFIGURACIÓN PRIVADA FIREBASE AUTH + REALTIME DATABASE
@@ -1209,8 +1212,18 @@
     if (typeof firebase !== "undefined") {
       fbApp = firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG);
       fbAuth = firebase.auth();
-      fbAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(() => {});
       fbDb = firebase.database();
+    }
+
+    // Marca propia de sesión: Firebase v10 guarda la sesión en IndexedDB (no en localStorage),
+    // por eso la detección anterior por "firebase:authUser:" fallaba y nunca usaba la caché.
+    const SESSION_HINT_KEY = "RIG_MGMT_SESSION_HINT";
+    function setSessionHint(on) {
+      try { on ? localStorage.setItem(SESSION_HINT_KEY, "1") : localStorage.removeItem(SESSION_HINT_KEY); } catch (_) {}
+    }
+    function setLoaderText(t) {
+      const el = document.getElementById("cloud-loader-text");
+      if (el) el.textContent = t;
     }
 
     async function handleFirebaseLogin(e) {
@@ -1260,6 +1273,7 @@
     async function executeFirebaseLogout() {
       closeLogoutConfirmModal();
       if (fbAuth) {
+        setSessionHint(false);
         await fbAuth.signOut();
         window.location.reload();
       }
@@ -1842,23 +1856,74 @@
       return raw.replace(/\/$/, "") + "/rig_management_state.json";
     }
 
-    async function loadProtectedFirebaseData() {
+    let cloudLoadPromise = null;
+    let cloudSynced = false;
+    let renderedFromCacheEarly = false;
+
+    // Lectura rápida: pide las claves (shallow) y luego cada rig por separado en paralelo,
+    // en vez de bajar un único nodo gigante con once("value") sobre la raíz.
+    async function fetchStateParallel() {
+      if (!currentAuthUser || !fbDb) return null;
+      const token = await currentAuthUser.getIdToken();
+      const base = (FIREBASE_CONFIG.databaseURL || DEFAULT_FIREBASE_URL).replace(/\/$/, "");
+      const shallow = async (path) => {
+        const res = await fetch(`${base}/${path}.json?shallow=true&auth=${encodeURIComponent(token)}`);
+        if (!res.ok) throw new Error("shallow " + res.status);
+        return (await res.json()) || {};
+      };
+      const rootKeys = Object.keys(await shallow("rig_management_state"));
+      if (!rootKeys.length) return null;
+      const rigKeys = rootKeys.includes("rigs") ? Object.keys(await shallow("rig_management_state/rigs")) : [];
+      if (rigKeys.length > 400) return undefined; // demasiadas lecturas: usar lectura completa
+      const root = fbDb.ref("rig_management_state");
+      const out = {};
+      const jobs = rootKeys.filter(k => k !== "rigs").map(k =>
+        root.child(k).once("value").then(sn => { out[k] = sn.val(); }));
+      const rigsObj = {};
+      rigKeys.forEach(k => jobs.push(
+        root.child("rigs/" + k).once("value").then(sn => { rigsObj[k] = sn.val(); })));
+      await Promise.all(jobs);
+      out.rigs = rigsObj;
+      return out;
+    }
+
+    async function fetchCloudState() {
+      try {
+        const fast = await fetchStateParallel();
+        if (fast) return fast;
+        if (fast === null) return null;
+      } catch (e) {
+        console.warn("Lectura paralela no disponible, usando lectura completa:", e);
+      }
+      const snap = await fbDb.ref("rig_management_state").once("value");
+      return snap.val();
+    }
+
+    function loadProtectedFirebaseData() {
+      if (cloudLoadPromise) return cloudLoadPromise;
+      cloudLoadPromise = doLoadProtectedFirebaseData().finally(() => { cloudSynced = true; });
+      return cloudLoadPromise;
+    }
+
+    async function doLoadProtectedFirebaseData() {
       document.getElementById("auth-gate").style.display = "none";
       SERVER_VIEW_CODE = extractViewCodeFromLocation(null);
 
       const hasCache = !!localStorage.getItem(LOCAL_DB_KEY);
       if (hasCache) {
-        loadLocalFallback();
+        if (!renderedFromCacheEarly) {
+          loadLocalFallback();
+          renderCurrentRoute();
+        }
         document.getElementById("cloud-loader").style.display = "none";
-        renderCurrentRoute();
       } else {
+        setLoaderText("Descargando datos del estudio...");
         document.getElementById("cloud-loader").style.display = "flex";
       }
 
       try {
         if (fbDb) {
-          const snap = await fbDb.ref("rig_management_state").once("value");
-          const cloudData = snap.val();
+          const cloudData = await fetchCloudState();
           if (cloudData && cloudData.rigs) {
             state = cloudData;
             normalizeStateArrays();
@@ -1892,6 +1957,7 @@
 
     function hasLocalFirebaseSession() {
       try {
+        if (localStorage.getItem(SESSION_HINT_KEY) === "1") return true;
         for (let i = 0; i < localStorage.length; i++) {
           const k = localStorage.key(i);
           if (k && k.startsWith("firebase:authUser:")) return true;
@@ -1903,32 +1969,35 @@
     function bootstrapApp() {
       const hasSession = hasLocalFirebaseSession();
       const cached = localStorage.getItem(LOCAL_DB_KEY);
-      let renderedFromCache = false;
 
-      if (!hasSession) {
-        document.getElementById("cloud-loader").style.display = "none";
-        document.getElementById("auth-gate").style.display = "flex";
-      } else if (cached) {
+      if (hasSession && cached) {
         try {
           loadLocalFallback();
           document.getElementById("cloud-loader").style.display = "none";
           document.getElementById("auth-gate").style.display = "none";
           renderCurrentRoute();
-          renderedFromCache = true;
+          renderedFromCacheEarly = true;
         } catch (e) {
           console.warn("Caché local inválida, esperando Firebase:", e);
         }
       }
+      // Sin caché: se mantiene el loader visible hasta que Firebase confirme si hay sesión
+      // (evita el parpadeo del login y la espera doble).
 
       if (fbAuth) {
         fbAuth.onAuthStateChanged((user) => {
           currentAuthUser = user;
           if (user) {
-            if (!renderedFromCache) {
+            setSessionHint(true);
+            if (!renderedFromCacheEarly) {
+              setLoaderText("Descargando datos del estudio...");
               document.getElementById("cloud-loader").style.display = "flex";
             }
+            document.getElementById("auth-gate").style.display = "none";
             loadProtectedFirebaseData();
           } else {
+            setSessionHint(false);
+            cloudLoadPromise = null;
             document.getElementById("cloud-loader").style.display = "none";
             document.getElementById("auth-gate").style.display = "flex";
           }
@@ -2018,6 +2087,7 @@
 
     async function commitRigPatchSave(rigId, toastMsg = "Archivo guardado") {
       if (!isAdmin() && !canCommentObservations() && !canUploadContent()) return;
+      if (cloudLoadPromise && !cloudSynced) { try { await cloudLoadPromise; } catch (_) {} }
       normalizeStateArrays();
       const rigIndex = state.rigs.findIndex(r => r.id === rigId);
       if (rigIndex === -1) {
@@ -2057,6 +2127,7 @@
         alert("🔒 Modo Lector activo: No tenés permisos para modificar ni guardar cambios.");
         return;
       }
+      if (cloudLoadPromise && !cloudSynced) { try { await cloudLoadPromise; } catch (_) {} }
       normalizeStateArrays();
       pushUndoSnapshot(toastMsg);
 
@@ -3684,13 +3755,10 @@
 
         if (failedFiles.length > 0) {
           alert(
-            (uploadedCount > 0 ? `⚠️ Se subieron ${uploadedCount} archivo(s), pero fallaron ${failedFiles.length}:
-
-` : "❌ No se pudo subir el archivo:
-
-") +
-            failedFiles.join("
-")
+            (uploadedCount > 0
+              ? `⚠️ Se subieron ${uploadedCount} archivo(s), pero fallaron ${failedFiles.length}:\n\n`
+              : "❌ No se pudo subir el archivo:\n\n") +
+            failedFiles.join("\n")
           );
         }
       } finally {
