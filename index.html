@@ -1226,6 +1226,7 @@
 
       try {
         await fbAuth.signInWithEmailAndPassword(email, pass);
+        document.getElementById("auth-gate").style.display = "none";
         btn.disabled = false;
         btn.textContent = "🔐 Ingresar al Sistema";
       } catch (err) {
@@ -1842,52 +1843,84 @@
       return raw.replace(/\/$/, "") + "/rig_management_state.json";
     }
 
-    async function loadProtectedFirebaseData() {
+    let isLoadingCloudData = false;
+
+    async function loadProtectedFirebaseData(isBackgroundSync = false) {
+      if (isLoadingCloudData) return;
+      isLoadingCloudData = true;
+
       document.getElementById("auth-gate").style.display = "none";
       SERVER_VIEW_CODE = extractViewCodeFromLocation(null);
 
       const hasCache = !!localStorage.getItem(LOCAL_DB_KEY);
-      if (hasCache) {
+      if (hasCache && !isBackgroundSync) {
         loadLocalFallback();
         document.getElementById("cloud-loader").style.display = "none";
         renderCurrentRoute();
-      } else {
+        isBackgroundSync = true;
+      } else if (!hasCache) {
         document.getElementById("cloud-loader").style.display = "flex";
       }
 
       try {
         if (fbDb) {
-          const snap = await fbDb.ref("rig_management_state").once("value");
+          const snap = await Promise.race([
+            fbDb.ref("rig_management_state").once("value"),
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error("Tiempo de espera agotado al conectar con Firebase")), 6000)
+            )
+          ]);
+
           const cloudData = snap.val();
           if (cloudData && cloudData.rigs) {
+            const prevSnapshot = isBackgroundSync ? buildLightweightSnapshot() : "";
             state = cloudData;
             normalizeStateArrays();
+
             if ((!state.adminEmails || state.adminEmails.length === 0) && currentAuthUser && currentAuthUser.email) {
               state.adminEmails = [currentAuthUser.email.toLowerCase().trim()];
               fbDb.ref("rig_management_state/adminEmails").set(state.adminEmails).catch(() => {});
             }
-            try { localStorage.setItem(LOCAL_DB_KEY, buildLightweightSnapshot()); } catch (_) {}
+
+            const nextSnapshot = buildLightweightSnapshot();
+            try {
+              localStorage.setItem(LOCAL_DB_KEY, nextSnapshot);
+            } catch (_) {}
+
+            resolveSharedSession();
+            document.getElementById("cloud-loader").style.display = "none";
+
+            if (!isBackgroundSync || prevSnapshot !== nextSnapshot) {
+              renderCurrentRoute();
+            }
           } else {
             if (!hasCache) loadLocalFallback();
             if ((!state.adminEmails || state.adminEmails.length === 0) && currentAuthUser && currentAuthUser.email) {
               state.adminEmails = [currentAuthUser.email.toLowerCase().trim()];
             }
             fbDb.ref("rig_management_state").set(state).catch(() => {});
+            resolveSharedSession();
+            document.getElementById("cloud-loader").style.display = "none";
+            if (!isBackgroundSync) renderCurrentRoute();
           }
         } else if (!hasCache) {
           loadLocalFallback();
+          resolveSharedSession();
+          document.getElementById("cloud-loader").style.display = "none";
+          renderCurrentRoute();
         }
       } catch (err) {
         console.error("Error leyendo Firebase protegido:", err);
+        document.getElementById("cloud-loader").style.display = "none";
         if (!hasCache) {
           alert("⚠️ No se pudo leer la base de datos de Firebase: " + (err.message || err));
           loadLocalFallback();
+          resolveSharedSession();
+          renderCurrentRoute();
         }
+      } finally {
+        isLoadingCloudData = false;
       }
-
-      resolveSharedSession();
-      document.getElementById("cloud-loader").style.display = "none";
-      renderCurrentRoute();
     }
 
     function hasLocalFirebaseSession() {
@@ -1924,10 +1957,7 @@
         fbAuth.onAuthStateChanged((user) => {
           currentAuthUser = user;
           if (user) {
-            if (!renderedFromCache) {
-              document.getElementById("cloud-loader").style.display = "flex";
-            }
-            loadProtectedFirebaseData();
+            loadProtectedFirebaseData(renderedFromCache);
           } else {
             document.getElementById("cloud-loader").style.display = "none";
             document.getElementById("auth-gate").style.display = "flex";
@@ -1940,7 +1970,7 @@
       }
     }
 
-    function asArray(val) {
+        function asArray(val) {
       if (Array.isArray(val)) return val.filter(v => v !== null && v !== undefined);
       if (val && typeof val === "object") {
         return Object.keys(val)
@@ -3683,15 +3713,10 @@
         }
 
         if (failedFiles.length > 0) {
-          alert(
-            (uploadedCount > 0 ? `⚠️ Se subieron ${uploadedCount} archivo(s), pero fallaron ${failedFiles.length}:
-
-` : "❌ No se pudo subir el archivo:
-
-") +
-            failedFiles.join("
-")
-          );
+          const header = uploadedCount > 0
+            ? `⚠️ Se subieron ${uploadedCount} archivo(s), pero fallaron ${failedFiles.length}:\n\n`
+            : "❌ No se pudo subir el archivo:\n\n";
+          alert(header + failedFiles.join("\n"));
         }
       } finally {
         isUploadingFile = false;
