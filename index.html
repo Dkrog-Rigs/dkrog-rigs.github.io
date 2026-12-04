@@ -7,8 +7,6 @@
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin />
   <link rel="preconnect" href="https://rig-management-estudio-default-rtdb.firebaseio.com" crossorigin />
   <link rel="preconnect" href="https://rig-management-estudio.firebaseapp.com" crossorigin />
-  <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin />
-  <link rel="preconnect" href="https://securetoken.googleapis.com" crossorigin />
   <style>
     :root {
       --bg-app: #090e1a;
@@ -790,6 +788,10 @@
 </head>
 <body>
 
+  <!-- FIREBASE SDK (COMPAT PARA ARCHIVO STANDALONE) -->
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
 
   <!-- PANTALLA DE LOGIN PRIVADO -->
   <div class="cloud-loader" id="auth-gate" style="display:none;background:radial-gradient(circle at top, #131f3a 0%, #070b14 100%);padding:20px;">
@@ -828,7 +830,7 @@
   <div class="cloud-loader" id="cloud-loader">
     <div class="spinner"></div>
     <div style="font-weight:700;font-size:15px;">Iniciando RIG MANAGEMENT SYSTEM...</div>
-    <div id="cloud-loader-text" style="font-size:12px;color:var(--text-muted);">Cargando espacios, carpetas y permisos de acceso</div>
+    <div style="font-size:12px;color:var(--text-muted);">Cargando espacios, carpetas y permisos de acceso</div>
   </div>
 
   <!-- SIDEBAR (ESTILO CLICKUP) -->
@@ -1079,11 +1081,6 @@
   <!-- TOAST -->
   <div class="toast" id="toast">✓ Cambios guardados</div>
 
-  <!-- FIREBASE SDK (COMPAT PARA ARCHIVO STANDALONE) -->
-  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
-  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
-
   <script>
     // =========================================================================
     // 0. CONFIGURACIÓN PRIVADA FIREBASE AUTH + REALTIME DATABASE
@@ -1212,18 +1209,8 @@
     if (typeof firebase !== "undefined") {
       fbApp = firebase.apps.length ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG);
       fbAuth = firebase.auth();
+      fbAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(() => {});
       fbDb = firebase.database();
-    }
-
-    // Marca propia de sesión: Firebase v10 guarda la sesión en IndexedDB (no en localStorage),
-    // por eso la detección anterior por "firebase:authUser:" fallaba y nunca usaba la caché.
-    const SESSION_HINT_KEY = "RIG_MGMT_SESSION_HINT";
-    function setSessionHint(on) {
-      try { on ? localStorage.setItem(SESSION_HINT_KEY, "1") : localStorage.removeItem(SESSION_HINT_KEY); } catch (_) {}
-    }
-    function setLoaderText(t) {
-      const el = document.getElementById("cloud-loader-text");
-      if (el) el.textContent = t;
     }
 
     async function handleFirebaseLogin(e) {
@@ -1273,7 +1260,6 @@
     async function executeFirebaseLogout() {
       closeLogoutConfirmModal();
       if (fbAuth) {
-        setSessionHint(false);
         await fbAuth.signOut();
         window.location.reload();
       }
@@ -1856,74 +1842,23 @@
       return raw.replace(/\/$/, "") + "/rig_management_state.json";
     }
 
-    let cloudLoadPromise = null;
-    let cloudSynced = false;
-    let renderedFromCacheEarly = false;
-
-    // Lectura rápida: pide las claves (shallow) y luego cada rig por separado en paralelo,
-    // en vez de bajar un único nodo gigante con once("value") sobre la raíz.
-    async function fetchStateParallel() {
-      if (!currentAuthUser || !fbDb) return null;
-      const token = await currentAuthUser.getIdToken();
-      const base = (FIREBASE_CONFIG.databaseURL || DEFAULT_FIREBASE_URL).replace(/\/$/, "");
-      const shallow = async (path) => {
-        const res = await fetch(`${base}/${path}.json?shallow=true&auth=${encodeURIComponent(token)}`);
-        if (!res.ok) throw new Error("shallow " + res.status);
-        return (await res.json()) || {};
-      };
-      const rootKeys = Object.keys(await shallow("rig_management_state"));
-      if (!rootKeys.length) return null;
-      const rigKeys = rootKeys.includes("rigs") ? Object.keys(await shallow("rig_management_state/rigs")) : [];
-      if (rigKeys.length > 400) return undefined; // demasiadas lecturas: usar lectura completa
-      const root = fbDb.ref("rig_management_state");
-      const out = {};
-      const jobs = rootKeys.filter(k => k !== "rigs").map(k =>
-        root.child(k).once("value").then(sn => { out[k] = sn.val(); }));
-      const rigsObj = {};
-      rigKeys.forEach(k => jobs.push(
-        root.child("rigs/" + k).once("value").then(sn => { rigsObj[k] = sn.val(); })));
-      await Promise.all(jobs);
-      out.rigs = rigsObj;
-      return out;
-    }
-
-    async function fetchCloudState() {
-      try {
-        const fast = await fetchStateParallel();
-        if (fast) return fast;
-        if (fast === null) return null;
-      } catch (e) {
-        console.warn("Lectura paralela no disponible, usando lectura completa:", e);
-      }
-      const snap = await fbDb.ref("rig_management_state").once("value");
-      return snap.val();
-    }
-
-    function loadProtectedFirebaseData() {
-      if (cloudLoadPromise) return cloudLoadPromise;
-      cloudLoadPromise = doLoadProtectedFirebaseData().finally(() => { cloudSynced = true; });
-      return cloudLoadPromise;
-    }
-
-    async function doLoadProtectedFirebaseData() {
+    async function loadProtectedFirebaseData() {
       document.getElementById("auth-gate").style.display = "none";
       SERVER_VIEW_CODE = extractViewCodeFromLocation(null);
 
       const hasCache = !!localStorage.getItem(LOCAL_DB_KEY);
       if (hasCache) {
-        if (!renderedFromCacheEarly) {
-          loadLocalFallback();
-          renderCurrentRoute();
-        }
+        loadLocalFallback();
         document.getElementById("cloud-loader").style.display = "none";
+        renderCurrentRoute();
       } else {
-        setLoaderText("Descargando datos del estudio...");
         document.getElementById("cloud-loader").style.display = "flex";
       }
 
       try {
         if (fbDb) {
-          const cloudData = await fetchCloudState();
+          const snap = await fbDb.ref("rig_management_state").once("value");
+          const cloudData = snap.val();
           if (cloudData && cloudData.rigs) {
             state = cloudData;
             normalizeStateArrays();
@@ -1957,7 +1892,6 @@
 
     function hasLocalFirebaseSession() {
       try {
-        if (localStorage.getItem(SESSION_HINT_KEY) === "1") return true;
         for (let i = 0; i < localStorage.length; i++) {
           const k = localStorage.key(i);
           if (k && k.startsWith("firebase:authUser:")) return true;
@@ -1969,35 +1903,32 @@
     function bootstrapApp() {
       const hasSession = hasLocalFirebaseSession();
       const cached = localStorage.getItem(LOCAL_DB_KEY);
+      let renderedFromCache = false;
 
-      if (hasSession && cached) {
+      if (!hasSession) {
+        document.getElementById("cloud-loader").style.display = "none";
+        document.getElementById("auth-gate").style.display = "flex";
+      } else if (cached) {
         try {
           loadLocalFallback();
           document.getElementById("cloud-loader").style.display = "none";
           document.getElementById("auth-gate").style.display = "none";
           renderCurrentRoute();
-          renderedFromCacheEarly = true;
+          renderedFromCache = true;
         } catch (e) {
           console.warn("Caché local inválida, esperando Firebase:", e);
         }
       }
-      // Sin caché: se mantiene el loader visible hasta que Firebase confirme si hay sesión
-      // (evita el parpadeo del login y la espera doble).
 
       if (fbAuth) {
         fbAuth.onAuthStateChanged((user) => {
           currentAuthUser = user;
           if (user) {
-            setSessionHint(true);
-            if (!renderedFromCacheEarly) {
-              setLoaderText("Descargando datos del estudio...");
+            if (!renderedFromCache) {
               document.getElementById("cloud-loader").style.display = "flex";
             }
-            document.getElementById("auth-gate").style.display = "none";
             loadProtectedFirebaseData();
           } else {
-            setSessionHint(false);
-            cloudLoadPromise = null;
             document.getElementById("cloud-loader").style.display = "none";
             document.getElementById("auth-gate").style.display = "flex";
           }
@@ -2087,7 +2018,6 @@
 
     async function commitRigPatchSave(rigId, toastMsg = "Archivo guardado") {
       if (!isAdmin() && !canCommentObservations() && !canUploadContent()) return;
-      if (cloudLoadPromise && !cloudSynced) { try { await cloudLoadPromise; } catch (_) {} }
       normalizeStateArrays();
       const rigIndex = state.rigs.findIndex(r => r.id === rigId);
       if (rigIndex === -1) {
@@ -2127,7 +2057,6 @@
         alert("🔒 Modo Lector activo: No tenés permisos para modificar ni guardar cambios.");
         return;
       }
-      if (cloudLoadPromise && !cloudSynced) { try { await cloudLoadPromise; } catch (_) {} }
       normalizeStateArrays();
       pushUndoSnapshot(toastMsg);
 
@@ -3755,10 +3684,13 @@
 
         if (failedFiles.length > 0) {
           alert(
-            (uploadedCount > 0
-              ? `⚠️ Se subieron ${uploadedCount} archivo(s), pero fallaron ${failedFiles.length}:\n\n`
-              : "❌ No se pudo subir el archivo:\n\n") +
-            failedFiles.join("\n")
+            (uploadedCount > 0 ? `⚠️ Se subieron ${uploadedCount} archivo(s), pero fallaron ${failedFiles.length}:
+
+` : "❌ No se pudo subir el archivo:
+
+") +
+            failedFiles.join("
+")
           );
         }
       } finally {
@@ -4753,10 +4685,47 @@
       openMarkerModal("", clickedISO, rigId);
     }
 
-    let resizeState = null;
+    let barDragAction = null;
+
+    function startBarMove(e, rigId, originISO, totalCols) {
+      if (!isAdmin() || e.button !== 0) return;
+      if (ganttPinMode || e.altKey) return;
+      if (e.target.closest(".gantt-resize-handle")) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      const rig = state.rigs.find(r => r.id === rigId);
+      if (!rig) return;
+      const m = calcRigMetrics(rig);
+      const barEl = e.currentTarget;
+      const cellEl = barEl.closest(".gantt-timeline-cell");
+      const cellWidth = cellEl.getBoundingClientRect().width || 800;
+      const pxPerCol = cellWidth / totalCols;
+
+      barDragAction = {
+        mode: "move",
+        rigId,
+        startX: e.clientX,
+        moved: false,
+        cellWidth,
+        totalCols,
+        pxPerCol,
+        origStartDate: rig.startDate,
+        origEndDate: m.endDate,
+        origLeftPx: parseFloat(barEl.style.left) || 0,
+        origWidthPx: parseFloat(barEl.style.width) || pxPerCol,
+        barEl
+      };
+
+      barEl.style.cursor = "grabbing";
+      barEl.style.zIndex = "25";
+      barEl.style.outline = "2px solid #38bdf8";
+      document.body.style.cursor = "grabbing";
+    }
 
     function startBarResize(e, rigId, side, originISO, totalCols) {
-      if (!isAdmin()) return;
+      if (!isAdmin() || e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
 
@@ -4766,18 +4735,21 @@
       const barEl = e.currentTarget.closest(".gantt-bar");
       const cellEl = barEl.closest(".gantt-timeline-cell");
       const cellWidth = cellEl.getBoundingClientRect().width || 800;
+      const pxPerCol = cellWidth / totalCols;
 
-      resizeState = {
+      barDragAction = {
+        mode: side === "right" ? "resize-right" : "resize-left",
         rigId,
-        side,
         startX: e.clientX,
+        moved: false,
         cellWidth,
         totalCols,
+        pxPerCol,
         origStartDate: rig.startDate,
         origEndDate: m.endDate,
         origBaseEstDays: Number(rig.baseEstDays || 1),
-        origLeftPct: parseFloat(barEl.style.left) || 0,
-        origWidthPct: parseFloat(barEl.style.width) || 2,
+        origLeftPx: parseFloat(barEl.style.left) || 0,
+        origWidthPx: parseFloat(barEl.style.width) || pxPerCol,
         barEl
       };
 
@@ -4786,57 +4758,87 @@
     }
 
     window.addEventListener("mousemove", (e) => {
-      if (!resizeState) return;
-      const dxPx = e.clientX - resizeState.startX;
-      const dxPct = (dxPx / resizeState.cellWidth) * 100;
-      const colPct = 100 / resizeState.totalCols;
+      if (!barDragAction) return;
+      const dxPx = e.clientX - barDragAction.startX;
+      if (Math.abs(dxPx) > 3) barDragAction.moved = true;
 
-      if (resizeState.side === "right") {
-        const nextW = Math.max(colPct, resizeState.origWidthPct + dxPct);
-        resizeState.barEl.style.width = `${nextW}%`;
-      } else {
-        const maxLeft = resizeState.origLeftPct + resizeState.origWidthPct - colPct;
-        const nextL = Math.max(0, Math.min(maxLeft, resizeState.origLeftPct + dxPct));
-        const nextW = resizeState.origWidthPct - (nextL - resizeState.origLeftPct);
-        resizeState.barEl.style.left = `${nextL}%`;
-        resizeState.barEl.style.width = `${Math.max(colPct, nextW)}%`;
+      const snapDays = Math.round(dxPx / barDragAction.pxPerCol);
+      const snappedDxPx = snapDays * barDragAction.pxPerCol;
+      const minW = Math.max(24, barDragAction.pxPerCol);
+
+      if (barDragAction.mode === "move") {
+        const maxLeftPx = Math.max(0, barDragAction.cellWidth - barDragAction.origWidthPx);
+        const nextLeftPx = Math.max(0, Math.min(maxLeftPx, barDragAction.origLeftPx + snappedDxPx));
+        barDragAction.barEl.style.left = `${nextLeftPx}px`;
+      } else if (barDragAction.mode === "resize-right") {
+        const nextWidthPx = Math.max(minW, barDragAction.origWidthPx + snappedDxPx);
+        barDragAction.barEl.style.width = `${nextWidthPx}px`;
+      } else if (barDragAction.mode === "resize-left") {
+        const maxLeftPx = barDragAction.origLeftPx + barDragAction.origWidthPx - minW;
+        const nextLeftPx = Math.max(0, Math.min(maxLeftPx, barDragAction.origLeftPx + snappedDxPx));
+        const nextWidthPx = barDragAction.origWidthPx - (nextLeftPx - barDragAction.origLeftPx);
+        barDragAction.barEl.style.left = `${nextLeftPx}px`;
+        barDragAction.barEl.style.width = `${Math.max(minW, nextWidthPx)}px`;
       }
     });
 
     window.addEventListener("mouseup", (e) => {
-      if (!resizeState) return;
-      const rs = resizeState;
-      resizeState = null;
-      document.body.style.cursor = "";
-      if (rs.barEl) rs.barEl.classList.remove("resizing");
+      if (!barDragAction) return;
+      const act = barDragAction;
+      barDragAction = null;
 
-      const dxPx = e.clientX - rs.startX;
-      const deltaDays = Math.round(dxPx / (rs.cellWidth / rs.totalCols));
+      document.body.style.cursor = "";
+      if (act.barEl) {
+        act.barEl.classList.remove("resizing");
+        act.barEl.style.cursor = "";
+        act.barEl.style.zIndex = "";
+        act.barEl.style.outline = "";
+      }
+
+      const dxPx = e.clientX - act.startX;
+      const deltaDays = Math.round(dxPx / act.pxPerCol);
+
+      if (act.moved) {
+        justResizedBar = true;
+        setTimeout(() => { justResizedBar = false; }, 120);
+      }
+
       if (deltaDays === 0) return;
 
-      justResizedBar = true;
-      setTimeout(() => { justResizedBar = false; }, 120);
-
-      const rig = state.rigs.find(r => r.id === rs.rigId);
+      const rig = state.rigs.find(r => r.id === act.rigId);
       if (!rig) return;
+
+      if (act.mode === "move") {
+        const p = act.origStartDate.split("-").map(Number);
+        const d = new Date(p[0], p[1] - 1, p[2]);
+        d.setDate(d.getDate() + deltaDays);
+        rig.startDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+        const updatedM = calcRigMetrics(rig);
+        markDirty();
+        preserveGanttScrollAndRender();
+        showToast(`📅 ${rig.name}: ${rig.startDate} → ${updatedM.endDate}`);
+        return;
+      }
+
       const m = calcRigMetrics(rig);
       const extraNonBaseDays = Number((m.customsDays + m.layoutDays).toFixed(1));
 
-      if (rs.side === "right") {
-        const ep = rs.origEndDate.split("-").map(Number);
+      if (act.mode === "resize-right") {
+        const ep = act.origEndDate.split("-").map(Number);
         const newEndObj = new Date(ep[0], ep[1] - 1, ep[2]);
         newEndObj.setDate(newEndObj.getDate() + deltaDays);
         const newEndISO = `${newEndObj.getFullYear()}-${String(newEndObj.getMonth() + 1).padStart(2, "0")}-${String(newEndObj.getDate()).padStart(2, "0")}`;
         const newTotalWorkdays = countWorkdaysInclusive(rig.startDate, newEndISO);
         rig.baseEstDays = Math.max(0.5, Number((newTotalWorkdays - extraNonBaseDays).toFixed(1)));
-      } else {
-        const sp = rs.origStartDate.split("-").map(Number);
+      } else if (act.mode === "resize-left") {
+        const sp = act.origStartDate.split("-").map(Number);
         const newStartObj = new Date(sp[0], sp[1] - 1, sp[2]);
         newStartObj.setDate(newStartObj.getDate() + deltaDays);
         const newStartISO = `${newStartObj.getFullYear()}-${String(newStartObj.getMonth() + 1).padStart(2, "0")}-${String(newStartObj.getDate()).padStart(2, "0")}`;
-        if (newStartISO <= rs.origEndDate) {
+        if (newStartISO <= act.origEndDate) {
           rig.startDate = newStartISO;
-          const newTotalWorkdays = countWorkdaysInclusive(newStartISO, rs.origEndDate);
+          const newTotalWorkdays = countWorkdaysInclusive(newStartISO, act.origEndDate);
           rig.baseEstDays = Math.max(0.5, Number((newTotalWorkdays - extraNonBaseDays).toFixed(1)));
         }
       }
@@ -5214,14 +5216,12 @@
                         return `
                           <div class="gantt-bar ${um.isLate ? 'late' : ''} ${ganttPinMode ? 'pin-mode' : ''} ${urIsMaster ? 'master-bar' : ''}"
                                style="left:${leftPx}px;width:${widthPx}px;bottom:${barBottomPx}px;background:${complexityColorHex(ur.complexity)};"
-                               draggable="${isAdmin()}"
-                               ondragstart="dragGanttStart(event, '${ur.id}')"
-                               ondragend="dragGanttEnd(event, '${ur.id}', ${totalDays})"
+                               onmousedown="startBarMove(event, '${ur.id}', '${originISO}', ${totalDays})"
                                oncontextmenu="onBarRightClickPin(event, '${ur.id}', '${originISO}', ${totalDays})"
                                onclick="onBarClickWithPinCheck(event, '${ur.id}', '${originISO}', ${totalDays})"
-                               title="${ur.name} | ${ur.startDate} → ${um.endDate} (${um.totalEstDays}d) | Arrastrá extremos para alargar/acortar, arrastrá barra a otra fila para superponer, o Alt+Clic para poner marcador">
+                               title="${ur.name} | ${ur.startDate} → ${um.endDate} (${um.totalEstDays}d) | Arrastrá la barra para moverla de fecha o los extremos para alargar/acortar">
                             ${isAdmin() && !urIsMaster ? `<div class="gantt-resize-handle left" title="Arrastrar para cambiar fecha de inicio" onmousedown="startBarResize(event, '${ur.id}', 'left', '${originISO}', ${totalDays})" onclick="event.stopPropagation()"></div>` : ""}
-                            <span style="padding:0 4px;overflow:hidden;text-overflow:ellipsis;">${urIsMaster ? `📦 ${ur.name} (${urChildrenCount})` : `${isGroup ? ur.name + ' · ' : ''}${um.totalEstDays}d (${um.progress}%)`}</span>
+                            <span style="padding:0 4px;overflow:hidden;text-overflow:ellipsis;pointer-events:none;">${urIsMaster ? `📦 ${ur.name} (${urChildrenCount})` : `${isGroup ? ur.name + ' · ' : ''}${um.totalEstDays}d (${um.progress}%)`}</span>
                             ${isAdmin() && !urIsMaster ? `<div class="gantt-resize-handle right" title="Arrastrar para alargar o acortar duración" onmousedown="startBarResize(event, '${ur.id}', 'right', '${originISO}', ${totalDays})" onclick="event.stopPropagation()"></div>` : ""}
                           </div>
                         `;
